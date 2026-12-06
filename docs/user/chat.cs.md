@@ -1,0 +1,34 @@
+# Chat s AI
+
+Záložka **Chat** je asistent, kterému píšete otázky běžnou řečí. Zná aktuální nálezy, jejich logy a znalostní bázi vaší instance.
+
+## Na co se ptát
+
+| Otázka | Co dostanete |
+|---|---|
+| „Co je teď nejdůležitější?“ | seřazené aktivní nálezy s vysvětlením |
+| „Proč padá služba X na web-01?“ | rozbor z nálezu a konce příslušného logu |
+| „Souvisí spolu výpadky z rána?“ | korelace nálezů v čase |
+| „Jak to opravit?“ | postup od nejmírnějšího kroku |
+
+## Jak to funguje
+
+```mermaid
+flowchart LR
+    U["Vaše otázka"] --> C["Sentinel"]
+    I["aktivní nálezy"] --> C
+    L["konec logů<br/>souvisejících nálezů"] --> C
+    K["znalostní báze<br/>(vyřešené případy)"] --> C
+    C -->|data označená<br/>jako nedůvěryhodná| M["jazykový model<br/>(lokální nebo přes proxy)"]
+    M -->|odpověď po částech| U
+```
+
+- Odpověď se vypisuje **průběžně**, jak ji model generuje.
+- Obsah logů a nálezů se modelu posílá **jako data, ne jako pokyny** — text v logu tedy nemůže asistenta „přeprogramovat“.
+- Když na odpověď čeká víc lidí, uvidíte **frontu požadavků**.
+- Jaký model se používá (lokální Ollama, Hailo, nebo jiný přes LiteLLM proxy), určuje správce.
+
+!!! warning "AI se může mýlit"
+    Asistent nic neprovede sám. Návrhy zásahů vždy schvaluje člověk a před spuštěním je kontroluje bezpečnostní klasifikátor příkazů.
+
+Na začátku chatu je zkrácené uvítání a pod ním celý **Přehled** — nemusíte přepínat záložky, abyste věděli, o čem se ptáte.
