@@ -1,0 +1,125 @@
+# AI brána
+
+**sentinel-ai-gateway** je jeden koncový bod kompatibilní s OpenAI před několika backendy jazykových modelů. Sentinel na ni posílá všechna volání modelu — chat, analýzy i embeddingy znalostní báze — a brána rozhodne, který backend odpoví.
+
+## K čemu slouží
+
+- Máte víc modelů: malý na NPU kartě, větší na CPU nebo proxy jinde, a chcete napřed ten rychlý a ostatní jako zálohu.
+- NPU karta obslouží jeden dotaz najednou — brána dotazy řadí do fronty a interaktivní chat pouští před dávkovými úlohami.
+- Backendy se liší: některé ignorují `response_format`, některé neumí stream, přemýšlející modely vkládají do odpovědi bloky `<think>`. Brána to řeší na jednom místě, Sentinel nemusí.
+
+## Jak to funguje
+
+```mermaid
+flowchart LR
+    S["Sentinel"] -->|"/v1/chat/completions<br/>/v1/embeddings"| G["sentinel-ai-gateway<br/>127.0.0.1:5057"]
+    G -->|1.| H["NPU backend"]
+    G -->|2.| C["Ollama na CPU"]
+    G -->|embeddingy| C
+    G -.->|volitelně| X["externí API (klíč)"]
+```
+
+1. Přijde dotaz (`X-Priority: interactive` nebo `batch`; bez hlavičky je streamovaný dotaz interaktivní a ostatní dávkové).
+2. Brána vezme backendy v pořadí trasy pro daný druh (`chat`, `batch`, `embeddings`).
+3. Počká na volné místo u backendu (`max_concurrency`); interaktivní dotazy mají přednost.
+4. Upraví dotaz pro backend (model, pole navíc, pokyn k JSON místo `response_format` …) a pošle ho.
+5. Když backend neodpoví (chyba spojení, HTTP 5xx, timeout), zkusí další. Backend, který selže `fail_threshold`krát po sobě, se na `cooldown_seconds` vyřadí. Chyba dotazu (HTTP 4xx) se vrátí klientovi tak, jak je.
+6. Vyčistí odpověď (bloky `<think>`, řídicí tokeny) a vrátí ji; hlavička `X-Sentinel-Backend` říká, který backend odpověděl.
+
+Streamovaný dotaz může přepnout na zálohu jen před prvním tokenem. Backend s `no_stream: true` dostane obyčejný dotaz a brána odpověď vrátí jako stream o jednom kousku.
+
+## Instalace
+
+Repozitář s balíčky se na stroji nastaví jednou — viz [Instalace](../admin/installation.md). Pak:
+
+```bash
+sudo apt install sentinel-ai-gateway        # nebo: sudo dnf install sentinel-ai-gateway
+sudoedit /etc/sentinel/ai-gateway.yaml      # při první instalaci vznikne ze vzoru (0600)
+cd /opt/sentinel-ai-gateway && sudo venv/bin/python3 -m sentinel_ai_gateway --check-config
+sudo systemctl enable --now sentinel-ai-gateway
+curl -s http://127.0.0.1:5057/health
+```
+
+!!! note "Kontrolu spouštějte z instalačního adresáře"
+    `--check-config` musí běžet z `/opt/sentinel-ai-gateway` (služba ho má jako pracovní adresář); odjinud Python modul nenajde.
+
+Pak na ni přepněte Sentinel — v UI **AI → Backend** (superadmin), nebo v `config.yaml`:
+
+```yaml
+ai_gateway:
+  enabled: true
+  url: http://127.0.0.1:5057
+```
+
+## Konfigurace
+
+`/etc/sentinel/ai-gateway.yaml`:
+
+```yaml
+host: 127.0.0.1          # adresa mimo loopback vyžaduje api_keys
+port: 5057
+api_keys: []             # klienti posílají Authorization: Bearer <klíč>
+
+backends:                # pořadí = výchozí záložní cesta
+  - name: npu
+    type: ollama
+    url: http://localhost:8000/v1
+    model: <model>
+    max_concurrency: 1           # NPU karta obslouží jeden dotaz
+    timeout: 300
+    no_response_format: true     # ignoruje response_format → místo něj pokyn k JSON
+    no_stream: true              # neumí stream → odpověď jedním kouskem
+  - name: cpu
+    type: ollama
+    url: http://localhost:11434/v1
+    model: llama3.2
+    max_concurrency: 2
+    embeddings: true             # nomic-embed-text pro znalostní bázi
+  # - name: externi
+  #   type: openai
+  #   url: https://llm.example.com/v1
+  #   model: <model>
+  #   api_key: "<klíč>"
+  #   extra_body: {chat_template_kwargs: {enable_thinking: false}}
+
+routes:                  # volitelné pořadí podle druhu dotazu
+  chat: [npu, cpu]
+  batch: [cpu, npu]
+  embeddings: [cpu]
+
+fail_threshold: 3
+cooldown_seconds: 60
+```
+
+| Klíč backendu | Význam |
+|---|---|
+| `name`, `url`, `model` | jméno, základní adresa OpenAI API (`…/v1`), výchozí model |
+| `models` | další jména modelů, která backend přijme; neznámý požadovaný model se nahradí `model` |
+| `api_key` | klíč backendu (zůstává jen v bráně) |
+| `max_concurrency`, `timeout` | souběžné dotazy, sekundy na dotaz |
+| `embeddings` | backend obsluhuje `/v1/embeddings` |
+| `extra_body` | pole přidávaná ke každému dotazu |
+| `no_response_format`, `no_stream` | zvláštnosti backendu (viz výše) |
+| `strip_think`, `strip_control_tokens` | čištění odpovědi, ve výchozím stavu zapnuté |
+
+## Koncové body
+
+| Koncový bod | Přihlášení | |
+|---|---|---|
+| `POST /v1/chat/completions` | klíč | OpenAI chat API, umí `stream: true` |
+| `POST /v1/embeddings` | klíč | jen backendy s `embeddings: true` |
+| `GET /v1/models` | klíč | modely všech backendů |
+| `GET /status` | klíč | stav každého backendu: dostupnost, běžící a čekající dotazy, průměrná doba, tokeny, poslední chyba |
+| `GET /metrics` | klíč | metriky pro Prometheus |
+| `GET /health` | žádné | `200`, dokud je aspoň jeden backend dostupný, jinak `503` |
+
+„Klíč“ platí jen při nastaveném `api_keys`; na loopbacku bez klíčů jsou koncové body otevřené místním procesům. Okno **AI** v Sentinelu ukazuje `/status` v záložce Přehled.
+
+## Řešení problémů
+
+| Příznak | Příčina a řešení |
+|---|---|
+| `/health` vrací `503` | všechny backendy jsou po selháních vyřazené — `GET /status` ukáže `last_error` každého |
+| odpovídá druhý backend | první selhává: `last_error` v `/status`, `journalctl -u sentinel-ai-gateway` |
+| služba nenaběhne | `--check-config` (z `/opt/sentinel-ai-gateway`) řekne chybu — chybí `backends`, neznámý backend v `routes`, síťová adresa bez `api_keys` |
+| Sentinel ukazuje „Brána neodpovídá“ | špatná `ai_gateway.url` nebo zastavená služba |

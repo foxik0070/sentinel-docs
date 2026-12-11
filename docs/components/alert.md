@@ -1,0 +1,370 @@
+# Sentinel Alert
+
+Sentinel Alert is a **standalone web dashboard for network security**. A 3D globe shows where attacks are coming from right now; alongside it, Alert watches the machines on your network, services, DNS and the router. What it finds it can send to Sentinel as findings.
+
+!!! tip "In one sentence"
+    Sentinel watches **machines from the inside** (an agent on every machine). Alert watches **the network from the outside** — who is knocking on the door, who is logged in, what new thing has appeared on the network.
+
+## What it is for
+
+| Question | Where Alert answers it |
+|---|---|
+| Who is attacking me right now, and from where? | globe with attack arcs, top countries and attackers |
+| What did the trap (honeypot) catch? | attack history, detail of every hit |
+| Whom did fail2ban block? | bans on the globe and in the history |
+| Who is logged in over SSH right now, and from where? | users panel |
+| Do my machines have security updates pending, a firewall, root over SSH disabled? | Security Center tab |
+| What new thing has appeared on the local network? | Local Network tab |
+| Are my websites and services up? | Services tab |
+
+Alert is **independent of Sentinel**: it has its own service, port, database and login. The link to Sentinel is optional — without it, Alert works as a standalone dashboard.
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph Sources["Where data comes from"]
+        HP["Honeypot<br/>fake services"]
+        F2B["fail2ban<br/>on machines (SSH)"]
+        FSC["Security scan<br/>of machines (SSH)"]
+        LAN["LAN scanner"]
+        SVC["Service checks<br/>HTTP, TCP, ping, DNS"]
+        EXT["Router, Pi-hole,<br/>reverse proxy"]
+    end
+    HP --> A
+    F2B --> A
+    FSC --> A
+    LAN --> A
+    SVC --> A
+    EXT --> A
+    A["Sentinel Alert<br/>port 5056"] --> DB[("alerts.db")]
+    A -->|live, websocket| UI["Browser<br/>globe and tabs"]
+    A -->|HTTPS, optional| S["Sentinel<br/>findings"]
+    A -.->|optional| N["ntfy, Telegram,<br/>e-mail, MQTT…"]
+```
+
+1. The **honeypot** opens fake services (by default SSH on port 2222 and HTTP on 8080). Whoever connects to them is almost certainly a scanner or an attacker — a real user has no business there.
+2. **Every hit** gets a location (country, coordinates, provider) and is stored in the database.
+3. **SSH collection** connects to selected machines every 5 minutes and reads fail2ban bans and logged-in users.
+4. The **security scan** (Security Center) goes through the machines in the hosts file and finds out the OS, kernel, pending security updates, firewall, fail2ban and SSH settings.
+5. The **browser** receives new events live over a websocket — an arc appears on the globe within a second.
+6. **To Sentinel** (if configured) every event goes as an agent report. Sentinel turns it into a finding.
+
+### How it reports to Sentinel
+
+In Sentinel, Alert behaves like an **agent**: it has its own name and token and sends reports to the same address agents use.
+
+```mermaid
+sequenceDiagram
+    participant A as Sentinel Alert
+    participant S as Sentinel
+    loop every 60 s
+        A->>S: heartbeat (status ok)
+        S-->>A: 200 — node is online
+    end
+    Note over A: honeypot hit
+    A->>S: event honeypot_hit, severity low
+    S-->>A: 200 — a finding is created or confirmed
+    Note over A: a service stopped responding
+    A->>S: event service_monitor, status active
+    Note over A: the service is back
+    A->>S: event service_monitor, status ok
+    Note over S: the finding is resolved
+```
+
+| What happened in Alert | What Sentinel receives |
+|---|---|
+| honeypot hit | `fail2ban_honeypot` — severity `hit_severity` (default low), for an unusual hit `notable_severity` (default medium) |
+| fail2ban ban | `fail2ban` |
+| service went down / came back | `service_monitor` — status active / ok |
+| new, disconnected or returning device on the LAN | `port_security` |
+| every 60 s | heartbeat — keeps the node online |
+
+!!! info "What an unusual hit is"
+    A plain connection or port scan is expected noise. It is **unusual** when the attacker achieves something: enters credentials, runs a command (e.g. `wget`, `chmod`, `/bin/sh`), sends longer content — or when the hit comes from your own network. A bare protocol greeting (e.g. `SSH-2.0-…`) is not unusual.
+
+## Installation
+
+Alert is installed **as a package**. Add the package repository as described in [Installation](../admin/installation.md#1-add-the-package-repository).
+
+```bash
+sudo apt-get install sentinel-alert        # Debian / Ubuntu
+sudo dnf install sentinel-alert            # RHEL and derivatives
+```
+
+Installation needs Python 3.9 or newer and internet access — the package builds its own virtual environment with dependencies.
+
+| Path | Content |
+|---|---|
+| `/opt/sentinel-alert/` | code and virtual environment (`venv/`) |
+| `/usr/lib/systemd/system/sentinel-alert.service` | service; sets `SENTINEL_PATHS_DATA_DIR=/var/lib/sentinel-alert` |
+| `/var/lib/sentinel-alert/` | data: `alerts.db` database, service settings, backups, GeoIP databases |
+| `/etc/sentinel/sentinel-alert.conf` | configuration — **you create it** |
+
+Data lives outside `/opt` so that a package upgrade does not overwrite it.
+
+### Step by step
+
+1. **Create the configuration** — the minimum is login (see [Login and roles](#login-and-roles)):
+
+    ```ini
+    # /etc/sentinel/sentinel-alert.conf
+    [ldap]
+    enabled = true
+    host = ldap.example.com
+    base_dn = dc=example,dc=com
+    search_user_dn = ou=people
+    bind_dn = cn=readonly,dc=example,dc=com
+    bind_password = env:ALERT_LDAP_PASSWORD
+    admins = jdoe
+
+    [scanner]
+    ssh_key = /etc/sentinel/alert_id_ed25519
+    ```
+
+2. **Create an SSH key** if you want SSH collection, the machine scan, the router or the proxy:
+
+    ```bash
+    sudo ssh-keygen -t ed25519 -N '' -f /etc/sentinel/alert_id_ed25519
+    sudo ssh-copy-id -i /etc/sentinel/alert_id_ed25519.pub root@192.0.2.10
+    ```
+
+3. **Start the service:**
+
+    ```bash
+    sudo systemctl enable --now sentinel-alert
+    curl -s http://127.0.0.1:5056/healthz      # {"status": "ok"}
+    ```
+
+4. **Open** `http://<machine>:5056/` and log in.
+
+!!! tip "Attacker locations"
+    For accurate locations without depending on the internet, download the free `GeoLite2-City.mmdb` (and optionally `GeoLite2-ASN.mmdb`) from MaxMind and put them in `/var/lib/sentinel-alert/`. Location and ISP come **only** from these local databases — Alert sends no address to an external service. Without them attackers and users show as "Unknown". After you add the files and restart, a background task fills in the missing location and ISP of stored records from the databases.
+
+### Connecting to Sentinel
+
+1. In Sentinel, open the **Network Management** window → **Alert Nodes** tab → **Register**. Enter a name starting with `sentinel-alert` (e.g. `sentinel-alert-lab`) and optionally the address of Alert's web UI. Sentinel prints a token (only a superadmin sees it).
+2. Add to Alert's configuration:
+
+    ```ini
+    [sentinel]
+    url = https://sentinel.example.com/api/v1/agent/ingest
+    token = <token from step 1>
+    hostname = sentinel-alert-lab
+    ```
+
+3. Restart Alert: `sudo systemctl restart sentinel-alert`.
+4. Verify: in Alert, **Settings → TEST SENTINEL** prints `✓ Connected`; in Sentinel the node in the Alert Nodes tab is **online**.
+
+!!! warning "The URL is the full ingest address"
+    `url` must end with `/api/v1/agent/ingest` — Alert posts to exactly the address given and adds nothing. The name (`hostname`) must exactly match the name under which you registered the node in Sentinel.
+
+Every report of the bridge carries one event and `"partial": true`, so Sentinel does not close earlier findings of the node just because the next report (heartbeat, ban) does not mention them.
+
+## Configuration
+
+Everything is in one file, `/etc/sentinel/sentinel-alert.conf` (INI format). Set a different path with the `SENTINEL_CONF` variable. Changes take effect **after a service restart**.
+
+!!! tip "Two useful tricks"
+    - **Secrets outside the file:** the value `env:NAME` is read from an environment variable (e.g. `password = env:ALERT_PASS`).
+    - **Override by variable:** `SENTINEL_<SECTION>_<KEY>` takes precedence over the file (e.g. `SENTINEL_SERVER_PORT=5057`).
+
+### Basics
+
+| Section | Key | Default | Meaning |
+|---|---|---|---|
+| `[server]` | `host` | `0.0.0.0` | address the web UI listens on |
+| | `port` | `5056` | web UI port |
+| `[mode]` | `type` | `home` | `home` or `work` — see [Home and work mode](#home-and-work-mode) |
+| | `ips_file` | — | (work) file with blocked addresses, drawn on the globe |
+| | `who_file` | — | (work) CSV list of users: `name, department, ip, note` |
+| | `cluster_order` | — | (work) order of groups for logged-in user colours, e.g. `a,b,c` |
+| `[home]` | `lat`, `lon` | `0` | "home" location on the globe; `0` = detect from public IP |
+| `[paths]` | `data_dir` | `data/` next to the code | where to store data; the package sets `/var/lib/sentinel-alert` |
+| `[db]` | `retention_days` | `90` | how long to keep attacks and bans |
+| | `backup_dir` | `<data>/backups` | where to store daily database backups |
+
+### Login
+
+| Section | Key | Default | Meaning |
+|---|---|---|---|
+| `[ldap]` | `enabled` | off | log in via LDAP |
+| | `host` | — | server (`ldap://` / `ldaps://` may be given directly) |
+| | `port` | `389` | port |
+| | `use_ssl` | off | LDAPS |
+| | `base_dn`, `search_user_dn` | — | where to look for users |
+| | `user_login_attr` | `uid` | attribute holding the name (`sAMAccountName` for AD) |
+| | `bind_dn`, `bind_password` | — | service account used to look up the user |
+| | `admins` | — | comma-separated names with admin rights |
+| | `viewers` | — | comma-separated names of viewers |
+| `[auth]` | `username`, `password` | `admin` / `admin` | emergency local account (admin) — localhost only |
+| | `viewer_username`, `viewer_password` | — | emergency local viewer — localhost only |
+| | `secret` | random | key for signing logins; set it so logins survive a restart |
+| | `totp_secret` | — | two-factor authentication of the local admin (set in the UI) |
+| | `api_token` | — | token for read access via the API and for the inbound webhook |
+| | `trust_proxy_header` | — | header from a reverse proxy carrying the logged-in user (e.g. `X-Forwarded-User`) |
+| | `api_rate_limit` | `0` | limit of `/api/` requests per minute from one address (`0` = no limit) |
+
+### Data sources
+
+| Section | Key | Default | Meaning |
+|---|---|---|---|
+| `[honeypot]` | `ssh_port`, `http_port` | `2222`, `8080` | ports of the fake services |
+| | `extra_services` | — | more fake services: `ftp,telnet,smtp,rdp,smb` (ports 21, 23, 25, 3389, 445) |
+| `[collector]` | `enabled` | `true` | `false` = no collection of fail2ban and logged-in users over SSH |
+| | `ssh_user` | `root` | SSH user |
+| | `hosts_file` | `/etc/hosts` | where machines come from (for collection and the security scan) |
+| | `monitor_hosts` | — | explicit list of machines; empty = all from `hosts_file` |
+| | `exclude_hosts` | — | machines collection never connects to |
+| `[scanner]` | `enabled` | `false` | local network scanner (Local Network tab) |
+| | `ssh_key` | `conf/id_ed25519` next to the code | SSH key for collection, scan, router and proxy — **set it for the package** |
+| `[security_center]` | `enabled` | `true` | shows the Security Center tab |
+| | `scan_interval_minutes` | `60` | how often to scan machines; `0` = only once a day at 02:00 |
+| | `ignore_ips` | — | addresses that are not scanned |
+| | `ha_url` | — | Home Assistant address (e.g. `https://ha.example.com`) for Security Center alerts |
+| | `ha_webhook_id` | — | ID of a webhook-triggered automation in Home Assistant; Alert POSTs `{"title", "message"}` to `<ha_url>/api/webhook/<ha_webhook_id>`, no token. Without it no Security Center alerts are sent. The old `ha_token` is no longer used — the log warns when it is set without `ha_webhook_id` |
+| `[proxy]` | `server` | — | machine with the reverse proxy (nginx stream); empty = Proxy tab off |
+| | `ssh_user` | `root` | SSH user |
+| | `log_files` | `/var/log/nginx/proxy_public.log,…` | proxy logs that are read |
+| `[pihole]` | `hosts` | — | comma-separated Pi-hole v6 servers; empty = off |
+| | `primary`, `password` | — | main instance and API password |
+| `[mikrotik]` | `host` | — | RouterOS router; empty = off |
+| | `ssh_user` | `sentinel-user` | SSH user on the router |
+| | `auto_block` | `false` | block attackers automatically (home mode only) |
+| | `auto_block_threshold` | `3` | after how many honeypot hits from one address to block (a fail2ban ban blocks at once) |
+| | `honeypot_block_days` | `365` | for how many days to block an address caught by the honeypot |
+| | `auto_block_ignore` | — | networks that are never blocked, e.g. `192.0.2.0/24, 198.51.100.7` |
+| `[threat]` | `blocks_ips_file` | — | file with blocked addresses to draw on the globe |
+| | `intel_enabled` | `false` | download public lists of known attackers |
+| | `intel_autoblock` | `false` | block known attackers on the router (requires `auto_block`) |
+
+### Outputs
+
+| Section | Key | Default | Meaning |
+|---|---|---|---|
+| `[sentinel]` | `url`, `token`, `hostname` | — | connection to Sentinel (see above); empty `url` = no reports |
+| | `hit_severity` | `low` | severity of an ordinary honeypot hit |
+| | `notable_severity` | `medium` | severity of an unusual hit |
+| | `ca_bundle` | — | certificate of Sentinel's own certificate authority |
+| `[alerts]` | `enabled` | `false` | Alert's own notifications (new device, device offline, watched address, sudden attack spike) |
+| | `ntfy_url`, `telegram_token`, `telegram_chat`, `slack_webhook`, `discord_webhook`, `rocketchat_webhook` | — | notification channels |
+| | `smtp_host`, `smtp_port` (`587`), `smtp_user`, `smtp_pass`, `smtp_to` | — | e-mail |
+| | `syslog_host`, `syslog_port` (`514`) | — | forwarding to syslog |
+| `[mqtt]` | `host`, `port` (`1883`), `user`, `password`, `prefix` (`sentinel`) | — | metrics for Home Assistant |
+| `[siem]` | `url`, `index` (`sentinel-attacks`), `user`, `password` | — | export of attacks to OpenSearch / Elasticsearch |
+| `[integrations]` | `abuseipdb_key`, `virustotal_key`, `shodan_key`, `greynoise_key`, `misp_url`, `misp_key` | — | keys for looking up information about an address |
+
+!!! warning "`[collector] enabled = false` does not turn off all SSH"
+    It turns off only the collection of fail2ban and logged-in users. The **security scan** (Security Center) still goes to every machine in `hosts_file` (except `ignore_ips` and machines disabled in the UI). To restrict SSH completely, point `hosts_file` at a file listing only the machines Alert is allowed to reach.
+
+## Everyday use
+
+### Login and roles
+
+```mermaid
+flowchart LR
+    U["Name + password"] --> L{"local account<br/>from config?"}
+    L -->|yes, directly from localhost<br/>and password is not admin| OK["logged in"]
+    L -->|no| LD{"LDAP"}
+    LD -->|in admins| AD["admin"]
+    LD -->|others| VW["viewer"]
+    LD -->|failed| X["error 401"]
+```
+
+- **Normal login is via LDAP.** Whoever is in `[ldap] admins` is an admin. Everyone else is a viewer — a new name in LDAP does not get write access just because it exists.
+- **Local accounts** from `[auth]` are **emergency only**: they work only when connecting directly from localhost (e.g. over an SSH tunnel `ssh -L 5056:127.0.0.1:5056 machine`). They do not work through a reverse proxy. The password `admin` is always rejected.
+- **A login lasts 7 days.** After 5 failed attempts in a minute from one address, further attempts are refused for a minute.
+- **The API login address** is `POST /api/login` with a JSON body `{"username": "…", "password": "…"}`.
+
+| Role | May |
+|---|---|
+| not logged in | only the globe: attacks and bans in the last 24 h, top countries |
+| viewer | see everything (all tabs, database, report), change nothing |
+| admin | additionally change things: block on the router, edit settings, add and delete services, delete records |
+| API token (`api_token`) | read-only via the API (`X-API-Token` or `?token=`) |
+
+!!! info "Security Center and services only after login"
+    `/api/fsc/*` (machine inventory) and `/api/services/*` (service checks) return 401 without login. Viewers and the token may read; only an admin may change things (start a scan, exclude a machine from scanning, add or delete a service).
+
+### Tabs
+
+| Tab | What it shows | When it is visible |
+|---|---|---|
+| **THREAT MAP** | globe with attacks and bans, 24 h statistics, top attackers and countries, logged-in users, system log, attack history | always; not logged in = globe and countries only |
+| **SECURITY CTR** | machine matrix: OS, kernel, pending security updates by severity, firewall, fail2ban, root over SSH, accounts without password, end of OS support | logged in, `security_center.enabled`, home mode |
+| **PROXY MONITOR** | traffic through the reverse proxy: throughput, top domains, live feed, attacks | logged in, `[proxy] server`, home mode |
+| **LOCAL NETWORK** | devices on the LAN, network topology, router (address lists, rules, manual block) | logged in, `scanner.enabled` or `mikrotik.host`, home mode |
+| **SERVICES** | checks of websites and services with availability history | logged in, home mode |
+| **PIHOLE** | DNS statistics from Pi-hole: queries, blocked domains, timeline | logged in, `pihole.hosts`, home mode |
+
+After login the header has the buttons **SETTINGS** (settings, home mode only), **DB** (viewer of the attacks, bans, devices, users and audit tables) and **REPORT** (summary of the last 24 hours).
+
+### The globe
+
+| Control | What it does |
+|---|---|
+| drag | rotate the globe |
+| scroll wheel | zoom in / out |
+| click an arc or point | attack card: address, country, provider, port, protocol |
+| `/?solo=globe` | the globe alone, full screen (e.g. for a wall display) |
+
+A fresh attack is bright and thick and fades over 24 hours. An attacker already blocked on the router has a label instead of the "block" button. If an address keeps attacking more than a minute after being blocked, the warning **"⚠ útočí i po blokaci"** ("still attacking after block") appears — the router rule does not drop it for that traffic.
+
+### Home and work mode
+
+| | `home` (default) | `work` |
+|---|---|---|
+| Security Center, Proxy, Local Network, Services, Pi-hole | yes (as configured) | hidden |
+| Settings in the UI | yes | hidden (edit the file) |
+| Logged-in users | own collection over SSH | from the shared database, grouped |
+| Automatic blocking on the router | yes (if enabled) | never |
+
+**Logged-in users:** in home mode Alert checks the active SSH sessions on itself and on the collection machines every minute and shows only those from public addresses. In work mode with `who_file`, its own collection is turned off and the logged-in users table is filled by an **external collector** (your script writing into the `active_users` table in `alerts.db`). Each session carries a group (e.g. cluster A, cluster B). The users panel groups them — each group has a name, a coloured dot and a count, and the arcs on the globe use the same colour. Colours are assigned by `cluster_order`; a group not on the list gets a neutral "other". The group name is always printed, so identity never rests on colour alone.
+
+### Service checks
+
+| Type | What it checks |
+|---|---|
+| HTTP / HTTPS | status code, optionally text on the page, response time, certificate validity |
+| TCP | that the port on the machine is open |
+| Ping | that the machine responds |
+| DNS | name resolution, optionally against a given DNS server |
+| Heartbeat | reverse check — your script calls `POST /api/heartbeat/<id>` itself with the `X-Heartbeat-Token` header (the service detail shows the token to admins) |
+
+Checks run every 5 minutes (the interval can be changed in the tab). A state change (down / up) goes to Sentinel.
+
+### Blocking on the router
+
+A manual block adds the address to the `blocked_ips` list on a RouterOS router; the dropping itself is done by a rule that must exist on the router. With `auto_block = true` Alert blocks by itself: an address from a fail2ban ban at once, a honeypot attacker after `auto_block_threshold` hits. Automatically blocked honeypot addresses stay on the list for `honeypot_block_days` days, others for a week. Networks in `auto_block_ignore` are never blocked — not even manually.
+
+!!! warning "The webhook never blocks"
+    The inbound webhook (`POST /api/webhook/<api_token>`) can write a log line and draw an attack on the globe. It never triggers automatic blocking — someone holding only a read token must not be able to get an arbitrary address blocked.
+
+## Troubleshooting
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| Cannot log in with the local account | the local account works only directly from localhost and never with password `admin` | log in via LDAP, or over an SSH tunnel to `127.0.0.1:5056` with a changed password |
+| LDAP login fails | wrong `base_dn` / `search_user_dn` / `user_login_attr`, or service account | `journalctl -u sentinel-alert` — messages `LDAP: uzivatel nenalezen` (user not found), `LDAP: vyhledani selhalo` (search failed), `LDAP: bind uzivatele neprosel` (user bind failed) |
+| A logged-in user cannot change anything | not in `[ldap] admins`, so a viewer | add the name to `admins` and restart |
+| Everyone is logged out after a restart | `[auth] secret` is not set, a new one is generated | set a fixed `secret` |
+| Nothing on the globe | no attack yet, honeypot not running, or ports not reachable from outside | `curl -s http://127.0.0.1:5056/healthz`, check the firewall and forwarding of ports 2222 / 8080 |
+| Attacks or users show location / ISP "Unknown" | `GeoLite2-City.mmdb` (location) or `GeoLite2-ASN.mmdb` (ISP) missing — there is no online lookup | put the files in `/var/lib/sentinel-alert/` and restart; missing data of stored records is filled in |
+| Security Center alerts do not reach Home Assistant | `ha_url` or `ha_webhook_id` not set (an old `ha_token` alone is ignored), or the automation does not exist | create a webhook automation in Home Assistant and set both keys |
+| TEST SENTINEL: `Unauthorized` | name or token does not match the registration in Sentinel | compare `hostname` and `token` with Alert Nodes in Sentinel |
+| TEST SENTINEL: connection error | wrong `url` or certificate | `url` must end with `/api/v1/agent/ingest`; for your own CA set `ca_bundle` |
+| Node offline in Sentinel | Alert is not running or not reporting | `systemctl status sentinel-alert`, look for `bridge: heartbeat` in the log |
+| Failed root logins pile up on machines | collection or scan connects even where Alert's key is not authorised | `monitor_hosts` / `exclude_hosts`, `[collector] enabled = false`, `hosts_file` with allowed machines only |
+| Security Center shows `ERR: SSH failed` | Alert's key is missing on the machine or `ssh_key` points to a non-existent file | `ssh -i <ssh_key> root@<machine> true`; for the package set `[scanner] ssh_key` |
+| Pending updates are always 0 for a machine | the scan counts updates only on machines with `apt` | on RHEL machines the Sentinel agent reports them |
+| A tab is missing | the module is not configured, or work mode is on | see the [Tabs](#tabs) table |
+| A settings change had no effect | configuration is read only at startup | `sudo systemctl restart sentinel-alert` |
+| Router blocking "does not work" | the router lacks a rule dropping `blocked_ips` | add the rule; the "still attacking after block" warning confirms it |
+
+```bash
+journalctl -u sentinel-alert -f              # live log
+systemctl status sentinel-alert              # service status
+curl -s http://127.0.0.1:5056/healthz        # database, modules, host reachability test
+```
+
+Without login `/healthz` returns only the state (`ok` / `degraded`). Details — database, modules and the result of the reachability test of the configured router, proxy and Pi-hole — only after login. Since v2026.12.021 the whole interface is behind login; the public globe is gone.

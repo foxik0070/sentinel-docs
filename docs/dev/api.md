@@ -1,0 +1,745 @@
+# API reference
+
+This page lists the HTTP and Socket.IO interface of the Sentinel server: how to authenticate, which role each endpoint needs and what the most used endpoints return. Every route the server registers appears in one of the tables below. Descriptions are kept to one line; the source of truth is the route code in `sentinel/routes/`.
+
+!!! info "Related pages"
+    Roles and accounts are explained in [Access and roles](../admin/access.md), agent registration in [Agents](../admin/agents.md), outbound channels in [Notification channels](../admin/channels.md). How the web interface calls this API is described in [Frontend](frontend.md).
+
+## Basics
+
+Base URL
+:   `https://sentinel.example.com` — the server listens on port `5050` by default and normally sits behind a reverse proxy with TLS.
+
+Format
+:   JSON in and out unless stated otherwise. Some UI helper endpoints return HTML fragments (`{"html": "..."}`), exports return CSV, Markdown, HTML or YAML, and the streaming endpoints return Server-Sent Events.
+
+Issue keys in paths
+:   Endpoints with `<key_b64>` take the issue key (for example `AGENT|web01|agent_disk_monitor`) encoded as Base64. URL-encode the result, since standard Base64 may contain `/`, `+` and `=`.
+
+Version
+:   `version` in `/api/status_check` is **calendar** versioning `YYYY.MM.NNN`, not semver. The counter restarts every month, so compare it as a tuple of integers. An empty value means "unknown", not "old".
+
+## Authentication
+
+`requires_auth` checks credentials in this order: API key, browser session, HTTP Basic. Whichever matches first decides the role of the request.
+
+| Method | How to send it | Typical use | CSRF |
+|---|---|---|---|
+| API key | `X-API-Key: <key>` header | Scripts, integrations, mobile app | not required |
+| Session cookie | `session` cookie set by `POST /login` | Web interface | `X-CSRF-Token` header on POST/PUT/DELETE/PATCH |
+| HTTP Basic | `Authorization: Basic …` | Fallback for local or LDAP accounts | not required |
+| Agent token | `Authorization: Bearer <agent token>` | Only `/api/v1/agent/ingest` | not required |
+| Webhook token | `?token=` or HMAC signature | Only `/api/inbound/*` | not required |
+
+```bash
+# API key (recommended for scripts)
+curl -H "X-API-Key: $SENTINEL_KEY" https://sentinel.example.com/api/v1/issues
+
+# HTTP Basic (refused for accounts with 2FA enabled)
+curl -u alice:secret https://sentinel.example.com/api/status_check
+
+# Browser-style session: log in with a form, then reuse the cookie.
+# State-changing calls also need the CSRF token from <meta name="csrf-token"> of the main page.
+curl -c jar.txt -d "username=alice&password=secret" https://sentinel.example.com/login
+curl -b jar.txt https://sentinel.example.com/api/status_check
+```
+
+Details worth knowing:
+
+- **There is no `/api/login`.** Login is the HTML form `POST /login` (form fields `username`, `password`). With 2FA enabled the server answers with a second form and the code goes to `POST /login/totp` (field `totp_code`).
+- Sessions expire after `security.session_max_hours` (default 12 h) regardless of activity. A superadmin can revoke a session (`DELETE /api/sessions/<id>`).
+- A role changed by a superadmin reaches a signed-in user within five minutes; the session re-reads its role from the database at most every 5 min.
+- HTTP Basic is refused for accounts with TOTP enrolled — use the web login or an API key.
+- The instance client key (`/var/lib/sentinel/client_api_key`, used by the mobile app) maps to `superadmin`. Treat it like a root password.
+- `ip_whitelist` in `config.yaml` can restrict each role to CIDR ranges; a request from elsewhere gets `403`.
+- Pass the key in the header, never in the URL. The only exception is `/api/logs/tail/…`, which also accepts `?api_key=` for streaming clients.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant S as Script
+    participant SV as Sentinel
+    participant DB as Database
+    B->>SV: POST /login (username, password)
+    SV->>DB: check local account / LDAP, read role
+    alt TOTP enabled
+        SV-->>B: TOTP form
+        B->>SV: POST /login/totp (totp_code)
+    end
+    SV-->>B: Set-Cookie session (role, born, session id)
+    B->>SV: POST /api/... + cookie + X-CSRF-Token
+    SV->>SV: session revoked? older than session_max_hours? CSRF valid?
+    SV-->>B: 200 / 401 / 403
+    S->>SV: GET /api/v1/issues + X-API-Key
+    SV->>DB: verify_api_key -> scope
+    SV->>SV: scope -> role (+ root visibility)
+    SV-->>S: 200 JSON / 401 (bad key) / 429 (too many bad keys)
+```
+
+### Roles and scopes
+
+Roles, from the weakest: `viewer` < `operator` < `admin` < `superadmin`. In the tables below **any** means any authenticated caller (including a read-only key); **operator** means any role except `viewer`.
+
+An API key does not inherit the role of the user who created it. The role comes from the key's **scope**:
+
+| Scope | Role of the request | Sees the ROOT channel | Who may issue it |
+|---|---|---|---|
+| `read` | `viewer` | no | admin, superadmin |
+| `read:issues` | `viewer` | no | admin, superadmin |
+| `read:root` | `viewer` | **yes** | admin, superadmin |
+| `write` | `admin` | yes | superadmin |
+| `write:actions` | `admin` | yes | superadmin |
+| `admin:users` | `superadmin` | yes | superadmin |
+| `admin` (legacy) | `superadmin` | yes | superadmin |
+
+!!! warning "The ROOT channel disappears silently"
+    With `read` or `read:issues`, findings from the ROOT channel are simply absent from responses — no error, no flag. Use `read:root` when a read-only tool must see them. Unknown scopes fall back to `viewer`.
+
+An admin sees and revokes only the keys they created; a superadmin sees all of them. The secret is returned once, at creation.
+
+### Errors and limits
+
+| Status | Meaning |
+|---|---|
+| `400` | Invalid parameter or body (`{"error": "..."}`) |
+| `401` | Not authenticated. Requests with `X-Requested-With: XMLHttpRequest` get JSON; others are redirected to `/login` |
+| `403` | Authenticated but the role is too low, CSRF token missing (`X-CSRF-Error: 1` header), IP banned or outside `ip_whitelist` |
+| `404` | Unknown object, or a feature that is switched off (for example `/api/autonomy`, `/status`) |
+| `429` | Rate limit hit |
+| `500` | Server error, `{"error": "..."}` |
+
+| Limit | Default | Config key |
+|---|---|---|
+| Agent ingest (`/api/v1/agent/ingest`, `/api/v1/ingest/bulk`) | 120 requests/min per IP | `security.rate_limit_ingest` |
+| Chat (`/api/chat`, `/api/chat/stream`) | 60 requests/min per IP | `security.rate_limit_chat` |
+| File upload (`/api/upload_file`) | 10 requests/min per IP | `security.rate_limit_upload` |
+| Invalid API keys | 20 per minute per IP, then `429` | — |
+| Failed logins | 5 attempts, then the IP is banned for 300 s | `security.login_max_attempts`, `security.login_ban_time` |
+
+Addresses in `security.whitelist` are exempt from rate limits and bans.
+
+## Endpoints
+
+### Login, session and 2FA
+
+| Method | Path | Role | Description |
+|---|---|---|---|
+| GET | `/` | any | Web interface (HTML) |
+| GET, POST | `/login` | public | Login form; POST with `username`, `password` |
+| POST | `/login/totp` | public | Second login step with `totp_code` (brute-force protected) |
+| GET | `/logout` | public | Ends the session and redirects to `/login` |
+| GET | `/api/2fa/status` | any | 2FA state of the current user |
+| POST | `/api/2fa/setup` | any | New TOTP secret, provisioning URI and QR code (base64 PNG) |
+| POST | `/api/2fa/enable` | any | Enable 2FA after verifying the first code |
+| POST | `/api/2fa/disable` | any / admin | Disable your own 2FA with a valid `code`; an admin may pass `username` of another user |
+
+### Issues (findings)
+
+| Method | Path | Role | Description |
+|---|---|---|---|
+| GET | `/api/v1/issues` | any | Active findings as JSON with raw DB fields; `?include_ignored=1` adds ignored ones (see example below) |
+| GET | `/api/issues/meta` | any | Channels, detectors and statuses present among active findings |
+| GET | `/api/modal_issues/<channel>` | any | Rendered finding cards of one channel (HTML fragment); ROOT only for admins |
+| POST | `/api/issues/reorder` | any | Save your own card order in a channel (`channel`, `order`) |
+| GET | `/api/issues/triage` | any | Findings sorted for triage |
+| GET | `/api/issues/history` | any | Resolved findings (history) |
+| GET | `/api/issues/ignored` | any | Ignored keys |
+| GET | `/api/issues/with_deps` | any | Findings that declare a dependency (for the dependency graph) |
+| GET | `/api/issues/comment_counts` | any | Comment count per finding |
+| GET | `/api/issues/<key_b64>/detail` | any | Finding with its full timeline; ROOT findings need admin or `read:root` |
+| GET | `/api/issues/<key_b64>/timeline` | any | Older timeline (comments and actions only) |
+| GET | `/api/issues/<key_b64>/incident_timeline` | any | Chronology merged from all sources |
+| GET | `/api/issues/<key_b64>/markdown` | any | Finding as Markdown for copying |
+| GET | `/api/issues/<key_b64>/postmortem` | any | Model-generated postmortem in Markdown |
+| GET | `/api/issues/<key_b64>/similar` | any | Similar historical findings (text similarity) |
+| GET | `/api/issues/<key_b64>/changes` | any | What changed shortly before the finding appeared |
+| GET | `/api/issues/<key_b64>/telemetry_context` | any | Telemetry around the moment of the finding (no model call) |
+| GET | `/api/issues/<key_b64>/runbook` | any | Runbook assembled from verified fixes |
+| GET | `/api/issues/<key_b64>/fix_attempts` | any | Recorded interventions and whether they worked |
+| GET, POST, DELETE | `/api/issues/<key_b64>/depends` | any / admin / admin | Read, add or remove a dependency on another finding |
+| GET | `/api/issues/<key_b64>/blocked_by` | any | Findings that depend on this one |
+| GET | `/api/issues/<key_b64>/comments` | any | Comments |
+| POST | `/api/issues/<key_b64>/comments` | any | Add a comment |
+| DELETE | `/api/issues/comments/<comment_id>` | admin | Delete a comment |
+| GET | `/api/issues/<key_b64>/tags` | any | Tags of a finding |
+| POST | `/api/issues/<key_b64>/tags` | admin | Add a tag |
+| DELETE | `/api/issues/tags/<tag_id>` | admin | Remove a tag |
+| GET | `/api/issues/tags/all` | any | All tags in use |
+| GET | `/api/issues/tags/counts` | any | Number of findings per tag |
+| POST | `/api/issues/<key_b64>/label_color` | admin | Set the colour label of a card |
+| POST | `/api/issues/<key_b64>/acknowledge` | admin | Acknowledge |
+| POST | `/api/issues/<key_b64>/unacknowledge` | admin | Remove acknowledgement |
+| POST | `/api/issues/<key_b64>/resolve` | admin | Mark as resolved by a person; the detector raises it again if the problem persists |
+| POST | `/api/issues/<key_b64>/recheck` | operator | Check deterministically whether the finding still applies |
+| POST | `/api/issues/<key_b64>/ignore` | admin | Ignore permanently; enforced where findings are created, so it does not come back |
+| DELETE | `/api/issues/<key_b64>/ignore` | admin | Cancel ignoring |
+| POST | `/api/issues/<key_b64>/delete` | admin | Delete the finding |
+| DELETE | `/api/issues/<key_b64>/delete` | admin | Delete the finding (REST form) |
+| POST | `/api/issues/delete_all/<channel>` | admin | Delete all active findings of a channel |
+| POST | `/api/issues/<key_b64>/severity` | admin | Override severity |
+| POST | `/api/issues/<key_b64>/assign` | admin | Assign to a user |
+| POST | `/api/issues/<key_b64>/merge` | admin | Merge into another finding |
+| POST | `/api/issues/<key_b64>/false_positive` | admin | Create a false-positive rule from the finding |
+| POST | `/api/issues/bulk_acknowledge` | admin | Acknowledge several findings |
+| POST | `/api/issues/bulk_severity` | admin | Set severity of several findings |
+| POST | `/api/issues/bulk_assign` | admin | Assign several findings |
+| POST | `/api/issues/export_csv` | any | CSV of selected findings |
+| POST | `/api/issues/snooze` | admin | Snooze for `hours` (1, 4, 24 or 72) |
+| POST | `/api/issues/unsnooze` | admin | Cancel snooze |
+| GET | `/api/ignored` | any | Ignored findings with who, when and whether they still report |
+| DELETE | `/api/ignored/<key_b64>` | admin | Remove a key from the ignore list |
+| GET | `/api/snooze/rules` | any | Snooze rules |
+| POST | `/api/snooze/rules` | admin | Add a snooze rule |
+| DELETE | `/api/snooze/rules/<rule_id>` | admin | Delete a snooze rule |
+| POST | `/api/snooze/rules/<rule_id>/toggle` | admin | Enable or disable a snooze rule |
+| GET | `/api/suppress/rules` | any | Suppression rules |
+| POST | `/api/suppress/rules` | admin | Add a suppression rule |
+| DELETE | `/api/suppress/rules/<rule_id>` | admin | Delete a suppression rule |
+| GET | `/api/false_positives` | admin | False-positive rules |
+| DELETE | `/api/false_positives/<fp_id>` | admin | Delete a false-positive rule |
+| GET | `/api/incidents` | any | Active findings grouped into incidents by time of creation (`window`, `min_size`); ROOT only for superadmin |
+| POST | `/api/incidents/analyze` | operator | Model marks cause and consequences in a group (`incident_id` or `keys`) |
+| GET | `/api/overview` | any | Overview tiles, trend, heatmap; `since=<ISO time>` adds what appeared and disappeared |
+| GET | `/api/host/<hostname>` | any | Host card: agent, active findings, AI sessions, 24 h telemetry |
+| GET | `/api/hosts/<host>/profile` | any | What a normal day looks like on this host |
+| GET | `/api/hosts/<host>/blast_radius` | any | Who is affected if this host fails |
+| GET | `/api/channel-colors` | any | Colours of channels for the UI |
+| GET | `/api/alerts/host_heatmap` | any | Host × time heatmap of findings |
+| GET | `/api/alerts/timeline` | any | Timeline of findings |
+| GET | `/api/search` | any | Full-text search across findings, agents and wiki |
+| GET | `/api/root_audit` | admin | Root session audit (latest N per server, active always included); also `read:root` keys, like the ROOT channel |
+| GET | `/api/ai_sessions` | any | Captured AI tool sessions; running ones always, finished ones capped per host |
+| GET | `/api/dashboard` | any | Dashboard counters and charts |
+| GET | `/api/get_status_html` | any | Status block for the UI (HTML fragment) |
+
+### Analytics and reports
+
+| Method | Path | Role | Description |
+|---|---|---|---|
+| GET | `/api/analytics/resolution_time` | any | Average resolution time per detector |
+| GET | `/api/analytics/slo` | any | Uptime and error budget per host |
+| GET | `/api/analytics/flapping` | any | Most frequently re-appearing findings |
+| GET | `/api/analytics/alert_fatigue` | any | Noise statistics per detector |
+| GET | `/api/analytics/changes_recent` | any | New findings in the last window (default 1 h) |
+| GET | `/api/analytics/forecast` | any | Linear forecast of finding counts |
+| GET | `/api/analytics/health_forecast` | any | Weekly outlook of what is likely to fail next |
+| GET | `/api/analytics/dependencies` | any | Derived dependencies between hosts with source and confidence |
+| GET | `/api/analytics/config_drift` | admin | Hosts that diverged from the majority |
+| POST | `/api/analytics/docs_check` | any | Statements in documentation that no longer hold |
+| GET | `/api/analytics/baseline` | any | Host baselines, seasonality, quiet places |
+| GET | `/api/analytics/work_queue` | any | Work queue ordered by impact × confidence |
+| GET | `/api/analytics/incident_patterns` | any | Common denominators, systemic problems, cascades |
+| GET | `/api/analytics/playbooks` | any | Procedures derived from manual fixes that worked |
+| GET | `/api/analytics/degradation` | any | Metrics that grow but have not crossed a threshold yet |
+| GET | `/api/analytics/missing_signals` | any | Metrics that stopped arriving |
+| GET | `/api/analytics/false_alarms` | any | Findings that repeatedly resolve on their own |
+| GET | `/api/fix_attempts/stats` | any | How many interventions actually worked |
+| POST | `/api/fix_attempts/verify_now` | admin | Evaluate recorded interventions now |
+| GET | `/api/reports/monthly_trend` | any | Finding counts per month, last 12 months |
+| GET | `/api/reports/sla_compliance` | any | Share of findings resolved within SLA |
+| GET | `/api/reports/plugin_efficiency` | any | True/false positives per detector |
+| POST | `/api/reports/capacity_plan` | any | Model-written capacity plan from telemetry |
+| GET | `/api/health/history` | any | Instance health history |
+
+### Actions, autofix and SSH
+
+| Method | Path | Role | Description |
+|---|---|---|---|
+| GET | `/api/v1/actions` | any | Proposed actions; by default the review queue (pending and dry run) |
+| GET | `/api/v1/actions/<aid>/audit` | any | Lifecycle audit of one action |
+| GET | `/api/actions/audit_log` | any | Audit log of all actions, newest first |
+| POST | `/api/v1/actions/<aid>/review` | admin | Mark a dry-run action as reviewed (no execution) |
+| POST | `/api/v1/actions/<aid>/execute` | admin | Approve and execute |
+| POST | `/api/v1/actions/<aid>/update-command` | admin | Edit the command before execution |
+| POST | `/api/v1/actions/<aid>/delete` | admin | Discard the proposal |
+| POST | `/api/actions/plan_context` | admin | What is known about an intervention before it runs |
+| POST | `/api/issues/<key_b64>/analyze` | any | Send the finding and the tail of its log to the model; result stored as a comment |
+| POST | `/api/issues/<key_b64>/reanalyze` | admin | Run the analysis again |
+| POST | `/api/issues/<key_b64>/diagnose` | admin | Model proposes read-only diagnostic steps from a fixed catalogue |
+| POST | `/api/issues/<key_b64>/diagnose/run` | admin | Run approved steps and let the model evaluate the output |
+| POST | `/api/issues/<key_b64>/remediation_plan` | any | Ladder of interventions from observation to hard restart |
+| POST | `/api/issues/<key_b64>/causal_chain` | any | Cause → consequence tree |
+| POST | `/api/issues/<key_b64>/hypotheses` | any | Several hypotheses with probabilities |
+| POST | `/api/issues/<key_b64>/fix_attempt` | admin | Record an intervention; verified after about 15 min |
+| GET | `/api/v1/allowed-commands` | any | Command allowlist |
+| POST | `/api/v1/allowed-commands` | admin | Add an allowlist rule |
+| PUT | `/api/v1/allowed-commands/<rid>` | admin | Update a rule |
+| DELETE | `/api/v1/allowed-commands/<rid>` | admin | Delete a rule |
+| GET | `/api/v1/allowed-commands/export` | admin | Download the allowlist as JSON |
+| POST | `/api/v1/allowed-commands/import` | admin | Import the allowlist (`merge` or `replace`) |
+| GET | `/api/allowlist/auto_execute_suggestions` | admin | Rules with a proven success rate, candidates for the Auto-execute flag (which only records a match, it never runs a command) |
+| POST | `/api/ssh/execute` | admin | Run one allowlisted command over SSH |
+| POST | `/api/ssh/stream` | admin | Same, output streamed as SSE |
+| POST | `/api/ssh/batch` | admin | One command on several hosts in parallel, result per host |
+| POST | `/api/ansible/run` | admin | Validated `ansible-playbook` run on a host |
+| GET | `/api/autonomy` | admin | Autonomy settings and history (`limit`); `404` when autonomy is off |
+
+### Agents and satellites
+
+| Method | Path | Role | Description |
+|---|---|---|---|
+| GET | `/api/agents/list` | any | Registered agents (never tokens) with `cluster` and `issues: {count, worst}`; ROOT counted only for admins |
+| GET | `/api/agents/detail` | any | Distinct agent groups for filters |
+| GET | `/api/agents/<hostname>/detail` | any | Agent detail |
+| GET | `/api/agents/<hostname>/issues` | any | Active findings of the agent |
+| GET | `/api/agents/<hostname>/telemetry` | any | Telemetry series of the agent |
+| GET | `/api/agents/<hostname>/health_score` | any | Composite health 0–100 |
+| GET | `/api/agents/<hostname>/health-score-legacy` | any | Older health score with breakdown |
+| GET | `/api/agents/<hostname>/health_history` | any | Daily finding counts (sparkline) |
+| GET | `/api/agents/health` | any | Health of all agents |
+| GET | `/api/agents/compare` | any | Telemetry of two agents side by side |
+| GET | `/api/agents/geomap` | any | Geographic position of agents by IP |
+| GET | `/api/topology/data` | any | Nodes and edges for the topology graph |
+| POST | `/api/agents/register` | superadmin | Register or update an agent, returns its token |
+| POST | `/api/agents/delete` | superadmin | Remove an agent |
+| POST | `/api/agents/<hostname>/regenerate-token` | superadmin | New token for one agent |
+| POST | `/api/agents/rotate_all_tokens` | superadmin | New tokens for all agents |
+| POST | `/api/agents/ignore_offline` | admin | Do not report an agent as offline |
+| POST | `/api/agents/<hostname>/maintenance` | admin | Maintenance mode (`minutes` or `clear`); findings are not stored meanwhile |
+| POST | `/api/agents/group/<group_name>/maintenance` | admin | Maintenance for a whole group |
+| POST | `/api/agents/<hostname>/group` | admin | Set the agent's group |
+| POST | `/api/agents/<hostname>/notes` | admin | Save notes |
+| GET | `/api/agents/<hostname>/labels` | any | Labels |
+| POST | `/api/agents/<hostname>/labels` | admin | Set labels |
+| GET | `/api/agents/<hostname>/heartbeat-timeout` | any | Heartbeat timeout of the agent |
+| POST | `/api/agents/<hostname>/heartbeat-timeout` | admin | Set heartbeat timeout |
+| GET | `/api/agents/<hostname>/thresholds` | any | Metric thresholds of the agent |
+| POST | `/api/agents/<hostname>/thresholds` | admin | Add a threshold |
+| DELETE | `/api/agents/thresholds/<tid>` | admin | Delete a threshold |
+| POST | `/api/agents/<hostname>/ping` | admin | Ping / port check from the server |
+| POST | `/api/agents/<hostname>/packages` | admin | Installed packages over SSH |
+| POST | `/api/agents/<hostname>/cve_scan` | admin | Pending security updates over SSH |
+| POST | `/api/agents/<hostname>/hw_metrics` | admin | Network, GPU, SMART and UPS data over SSH |
+| GET | `/api/agents/<hostname>/scheduled_actions` | admin | Planned actions for the host |
+| GET | `/api/agents/<hostname>/ssh_history` | admin | SSH commands run against the host |
+| GET | `/api/agents/<hostname>/ssh_history/<record_id>` | admin | Full output of one SSH record |
+| GET | `/api/agents/<hostname>/ssh_keys` | admin | Stored host keys (known_hosts) |
+| POST | `/api/agents/<hostname>/ssh_keys/rescan` | admin | Rescan the host key |
+| DELETE | `/api/agents/<hostname>/ssh_keys` | admin | Delete the stored host key |
+| GET | `/api/sentinel-alerts/list` | any | Registered sentinel-alert instances and their status |
+| POST | `/api/sentinel-alert/<hostname>/revoke-token` | superadmin | New token for a sentinel-alert instance |
+| POST | `/api/sentinel-alert/<hostname>/set-url` | admin | Set the web UI URL of a sentinel-alert instance |
+| GET | `/api/sentinel-hw/list` | any | Registered hardware units |
+| POST | `/api/sentinel-hw/register` | superadmin | Register a hardware unit |
+| POST | `/api/sentinel-hw/<hostname>/revoke-token` | superadmin | New token for a hardware unit |
+| GET | `/api/sentinel-hw/<hostname>/live` | any | Live data of a unit, proxied by the server |
+| POST | `/api/sentinel-hw/<hostname>/delete` | superadmin | Remove a hardware unit |
+| GET | `/api/overwatch/summary` | any | Cluster node status summary (from the cluster status ingest) |
+| GET | `/api/overwatch/nodes` | any | Cluster nodes (`cluster`, `jen_vadne=1` for faulty only, `limit`) |
+
+### Notifications and integrations
+
+Personal notification settings exist for `admin` and `superadmin`; other roles get `403`.
+
+| Method | Path | Role | Description |
+|---|---|---|---|
+| GET | `/api/me/notify` | admin | Your targets, categories, minimum severity, quiet hours, reports and per-detector states. The webhook ID is never returned |
+| POST | `/api/me/notify` | admin | Save your settings |
+| GET | `/api/me/notify/detectors` | admin | Detectors per category for per-detector states |
+| POST | `/api/me/notify/test` | admin | Test message to one of your targets (`target`) |
+| GET | `/api/notify_log` | admin | Sent notifications (`failed=1`, `limit`); superadmin may pass `all=1` |
+| GET | `/api/integrations/<name>/status` | any | State of `teams`, `mqtt` or `smtp` |
+| POST | `/api/integrations/<name>/toggle` | admin | Switch `teams` or `mqtt` on/off |
+| POST | `/api/integrations/<name>/save` | admin | Save integration settings to memory and `config.yaml` |
+| POST | `/api/integrations/<name>/test` | admin | Send a real test message |
+| GET | `/api/webhooks/deliveries` | admin | History of outbound webhook deliveries |
+| GET | `/api/rt/tickets` | any | Tickets from the ticket system (when configured) |
+| POST | `/api/rt/comment` | operator | Comment on a ticket |
+| POST | `/api/rt/take` | operator | Take a ticket |
+| POST | `/api/rt/status` | operator | Change ticket status |
+
+### Predictions and telemetry
+
+| Method | Path | Role | Description |
+|---|---|---|---|
+| GET | `/api/predictions/overview` | any | What will happen, what is changing, how many are stable (`horizon`, `host`, `lang`) |
+| GET | `/api/predictions/host` | any | Daily series of one host plus projection (`host`, `days`, `lang`) |
+| GET | `/api/predictions` | any | Older prediction list |
+| GET | `/api/predictions/capacity` | any | Time until disk/RAM is full from a linear trend |
+| GET | `/api/predictions/capacity_context` | any | What drives the growth |
+| POST | `/api/predictions/toggle_hidden` | admin | Hide or show a metric in predictions |
+| POST | `/api/predictions/reset_hidden` | admin | Show all hidden metrics again |
+| POST | `/api/telemetry/compare` | any | Compare a baseline window with the current one |
+
+### AI, chat and knowledge base
+
+| Method | Path | Role | Description |
+|---|---|---|---|
+| POST | `/api/chat` | any | Chat message or command (`message`); admin-only commands answer with a refusal for lower roles |
+| POST | `/api/chat/stream` | any | Model answer streamed as SSE |
+| POST | `/api/analyze/active_issues` | admin | Model summary of active findings |
+| POST | `/api/analyze/correlate` | admin | Model correlation of active findings |
+| POST | `/api/analyze/trend_report` | any | Trend report |
+| POST | `/api/analyze/auto_clusters` | any | Algorithmic grouping, optionally named by the model |
+| GET | `/api/analyze/daily_digest` | any | Last daily digest |
+| POST | `/api/analyze/daily_digest` | admin | Generate the digest now |
+| POST | `/api/analyze/infra_joke` | any | Joke about the current state, from templates |
+| GET | `/api/analyze/infra_joke_log` | any | Last 20 jokes |
+| POST | `/api/correlate` | admin | Compare an external attack timeline (file or text) with what Sentinel recorded |
+| POST | `/api/correlate/explain` | admin | Model summary of that correlation |
+| POST | `/api/analyze_single_file` | any | Analyse one log file |
+| POST | `/api/analyze_group_complex` | any | Analyse a group of log files |
+| POST | `/api/set_active_log` | any | Choose the log the chat works with |
+| POST | `/api/upload_file` | any | Upload a file for analysis (rate-limited) |
+| GET | `/api/logs/list` | any | Log files in the log directory |
+| GET, POST | `/api/logs/view` | any | Content of one log file (`filename`) |
+| GET | `/api/logs/tail/<filename>` | any | Tail of a log file |
+| POST | `/api/ai/feedback` | any | Rate an answer |
+| GET | `/api/ai/feedback/stats` | any | Share of useful answers |
+| GET | `/api/ai/runtime_stats` | any | Cache, token budget and inconsistencies |
+| GET | `/api/ai/token_stats` | any | Daily token statistics, 30 days |
+| POST | `/api/ai/explain_block` | any | Why a command was blocked and what to use instead |
+| GET | `/api/ai/allowlist_suggestions` | admin | Commands the model proposes repeatedly and that are safe |
+| GET | `/api/ai/audit` | admin | What the model received, returned and what happened |
+| POST | `/api/ai/eval/run` | admin | Run the evaluation suite in the background |
+| GET | `/api/ai/eval/results` | any | Last evaluation runs |
+| GET | `/api/ai/evals/from_incidents` | admin | Test cases generated from verified fixes |
+| GET | `/api/ai/training_export` | admin | Finding → verified fix pairs |
+| GET | `/api/ai/kb/export` | admin | Export the learned knowledge base |
+| POST | `/api/ai/kb/import` | superadmin | Import a knowledge base (format and checksum verified) |
+| GET | `/api/prompts` | admin | Current prompts |
+| PUT | `/api/prompts/<name>` | admin | Create or override a prompt |
+| DELETE | `/api/prompts/<name>` | admin | Delete a prompt override |
+| GET | `/api/benchmark/models` | any | Models offered by the model endpoint |
+| POST | `/api/benchmark/run` | admin | Benchmark models |
+| GET | `/api/ai/overview` | admin | AI window: mode, model, gateway state and its backends |
+| POST | `/api/ai/gateway` | superadmin | Save `ai_gateway` (`enabled`, `url`, `api_key` write-only, `clear_api_key`) |
+| POST | `/api/ai/gateway/test` | superadmin | Test a gateway: `/health` and the list of models |
+| GET | `/api/queue/details` | any | Requests in flight and queued tasks |
+| DELETE | `/api/queue/<item_id>` | admin | Cancel a queued task |
+| POST | `/api/queue/workers` | admin | Number of workers |
+| GET | `/api/kb/files` | any | Knowledge base files |
+| GET | `/api/kb/search` | any | Full-text search in knowledge base files |
+| POST | `/api/kb/upload` | admin | Upload a file |
+| POST | `/api/kb/delete` | admin | Delete a file |
+| POST | `/api/kb/reindex` | admin | Reindex the knowledge base |
+| POST | `/api/rag/reindex` | admin | Rebuild the vector index |
+| GET | `/api/rag/status` | any | Index state |
+| GET | `/api/rag/info` | any | Index details |
+| GET | `/api/runbooks` | any | Runbooks |
+| GET | `/api/runbooks/<issue_type_b64>` | any | Runbook for a finding type |
+| POST | `/api/runbooks/generate` | admin | Generate a runbook with the model |
+| DELETE | `/api/runbooks/<rb_id>` | admin | Delete a runbook |
+| GET | `/api/wiki` | any | Wiki pages |
+| GET | `/api/wiki/<slug>` | any | One wiki page |
+| POST | `/api/wiki` | admin | Save a wiki page |
+| DELETE | `/api/wiki/<slug>` | admin | Delete a wiki page |
+| GET | `/api/comments/templates` | any | Comment templates |
+| POST | `/api/comments/templates` | admin | Add a template |
+| DELETE | `/api/comments/templates/<tid>` | admin | Delete a template |
+
+### Users, roles, API keys and sessions
+
+| Method | Path | Role | Description |
+|---|---|---|---|
+| GET | `/api/users/roles` | superadmin | Users with role and audit data (`auth_source`, `last_login`, `login_count`, `online_seconds` …) |
+| POST | `/api/users/roles` | superadmin | Set a role (`username`, `role`: viewer, operator, admin, superadmin) |
+| DELETE | `/api/users/roles/<username>` | superadmin | Remove a stored role |
+| GET | `/api/users/list` | any | Users for the assignee picker |
+| GET | `/api/apikeys` | admin | API keys (admin: own only; superadmin: all). Metadata only |
+| POST | `/api/apikeys` | admin | Create a key `{name, scope, expires_at}`; returns `token` once |
+| DELETE | `/api/apikeys/<key_id>` | admin | Revoke a key (admin: own only) |
+| GET | `/api/sessions` | superadmin | Active sessions |
+| DELETE | `/api/sessions/<sid>` | superadmin | Revoke a session |
+| GET | `/api/user/theme` | any | Your theme, presets and allowed variables |
+| POST | `/api/user/theme` | any | Save `{preset, custom}` |
+
+### System, configuration and plugins
+
+| Method | Path | Role | Description |
+|---|---|---|---|
+| GET | `/api/status_check` | any | Header counters and server `version` (example below) |
+| GET | `/api/connection/status` | any | Connection and server overview |
+| GET | `/api/sys_info` | any | System information |
+| GET | `/api/sys_monitor_html` | any | System monitor block (HTML fragment) |
+| GET | `/api/metrics` | any | Internal metrics for the UI: AI latency, connected clients |
+| GET | `/api/timezone/info` | any | Configured display time zone |
+| POST | `/api/timezone/convert` | any | Convert a UTC time to the display time zone |
+| GET | `/api/changelog` | any | Changelog |
+| GET | `/api/openapi.json` | any | OpenAPI specification, generated from the registered routes |
+| GET | `/api/docs` | any | Swagger UI over that specification |
+| GET | `/api/config/view` | admin | Configuration with secrets masked |
+| GET | `/api/config/validate` | any | Configuration warnings |
+| GET | `/api/config/backup` | admin | Download `config.yaml` |
+| POST | `/api/config/restore` | admin | Upload a new `config.yaml` (reloaded) |
+| POST | `/api/config/update` | admin | Change configuration values |
+| GET | `/api/config/history` | admin | Configuration snapshots |
+| GET | `/api/config/history/<sid>` | admin | One snapshot |
+| GET | `/api/config/history/diff` | admin | Diff of two snapshots (`from`, `to`) |
+| GET | `/api/config/diff` | admin | Diff of the running and stored configuration |
+| POST | `/api/config/hash_password` | admin | bcrypt hash of a password for `config.yaml` |
+| POST | `/api/system/restart` | admin | Restart the service |
+| GET | `/api/system/errors` | admin | Recent server errors |
+| GET | `/api/system/ssh-config` | any | SSH settings and key fingerprint |
+| POST | `/api/system/ssh-config` | admin | Change SSH settings |
+| POST | `/api/system/ssh-key` | admin | Upload a new SSH private key |
+| GET | `/api/system/ssh-pubkey` | any | Public key for `authorized_keys` |
+| POST | `/api/system/ssh-test` | admin | Test SSH to a host |
+| POST | `/api/system/logrotate` | admin | Run logrotate for Sentinel logs |
+| POST | `/api/system/test-url` | admin | Test reachability of a URL |
+| POST | `/api/dns/check` | admin | Run the DNS check now |
+| GET, POST | `/api/admin/log_level` | admin | Read or change the log level at runtime |
+| GET | `/api/admin/db_stats` | admin | Database size and row counts |
+| GET | `/api/admin/audit_trail` | admin | Unified audit trail |
+| POST | `/api/admin/prune` | admin | Prune the database now |
+| POST | `/api/admin/aggregate_telemetry` | admin | Aggregate old telemetry now |
+| GET | `/api/admin/security_check` | admin | Check own security headers |
+| POST | `/api/admin/validate_url` | admin | Reject URLs pointing to private addresses (SSRF check) |
+| POST | `/api/plugins/reload` | admin | Reload detectors |
+| POST | `/api/plugins/toggle` | admin | Enable or disable a detector |
+| POST | `/api/plugins/toggle_notify` | admin | Notifications of a detector on/off |
+| GET | `/api/plugins/stats` | any | Detector statistics |
+| GET | `/api/plugins/graph` | any | Detector graph data |
+| GET | `/api/plugins/<plugin_name>/log` | any | Recent records produced by one detector (`limit`) |
+| GET | `/api/patterns` | any | Custom detection patterns |
+| POST | `/api/patterns` | admin | Add a pattern |
+| POST | `/api/patterns/<pid>/toggle` | admin | Enable or disable a pattern |
+| DELETE | `/api/patterns/<pid>` | admin | Delete a pattern |
+| POST | `/api/patterns/suggest` | admin | Model suggests patterns from historical findings |
+| GET | `/api/patterns/unmatched` | admin | Lines that look like problems but nothing caught them |
+| POST | `/api/patterns/unmatched/suggest` | admin | Model suggests a pattern for such lines |
+| GET | `/api/docs/nav` | any | Built-in documentation menu (`lang=en`) |
+| GET | `/api/docs/page` | any | One documentation page as HTML (`slug`) |
+| GET | `/api/docs/search` | any | Search the documentation (`q`) |
+| GET | `/api/docs/asset` | any | Image or file referenced by a page (`p`) |
+
+### Audit and forensics
+
+All forensics endpoints are admin-only. The window is `hours` or an explicit `since` / `until`.
+
+| Method | Path | Role | Description |
+|---|---|---|---|
+| GET | `/api/forensics/summary` | admin | Window statistics: hosts, actors, warnings, histogram |
+| GET | `/api/forensics/timeline` | admin | Merged timeline of root sessions, findings, actions, logins and AI sessions |
+| GET | `/api/forensics/security-log` | admin | Persistent security history, including rotated files |
+| GET | `/api/forensics/auto-response` | admin | Automatic responses, executed and refused |
+| GET | `/api/forensics/search` | admin | One account, IP or hostname across all sources (`q`) |
+| GET | `/api/forensics/export` | admin | One export for an incident report |
+
+### Exports
+
+| Method | Path | Role | Description |
+|---|---|---|---|
+| GET | `/api/export/incidents.csv` | any | Findings as CSV |
+| GET | `/api/export/incidents.md` | any | Findings as Markdown |
+| GET | `/api/export/incidents.html` | any | Findings as HTML report |
+| GET | `/api/export/telemetry.csv` | any | Telemetry as CSV |
+| GET | `/api/export/audit.csv` | admin | Audit log as CSV |
+| GET | `/api/export/grafana_dashboard.json` | any | Grafana dashboard definition |
+| GET | `/api/export/prometheus_rules.yaml` | any | Prometheus alerting rules from SLA and escalation settings |
+| GET | `/api/export/db_backup` | superadmin | Database backup |
+| GET | `/api/history` | any | Server release history (`HISTORY.md`) |
+
+### Ingest and inbound webhooks
+
+These endpoints do not use `requires_auth`; each has its own credential.
+
+| Method | Path | Credential | Description |
+|---|---|---|---|
+| POST | `/api/v1/agent/ingest` | `Authorization: Bearer <agent token>` | Agent report: heartbeat, events, metrics, AI sessions (example below) |
+| POST | `/api/v1/ingest/bulk` | token per item | Up to 100 agent reports in one request: `{"alerts": [{hostname, token, events}]}` |
+| POST | `/api/overwatch/ingest` | agent token in `X-Overwatch-Token` (or `token` in body) | Cluster status ingest: node health per cluster |
+| POST | `/api/ingest/windows` | `Authorization: Bearer <windows_ingest_key>` | Events from Windows hosts (`host`, `events`) |
+| POST | `/api/inbound/webhook` | webhook token | Generic alert: `host`, `plugin`, `message`, `severity`, `status` (`resolved` closes it) |
+| POST | `/api/inbound/grafana` | webhook token | Grafana alerts (legacy and unified alerting) |
+| POST | `/api/inbound/alertmanager` | webhook token | Prometheus Alertmanager |
+| POST | `/api/inbound/zabbix` | webhook token | Zabbix media type webhook (flat JSON) |
+
+**Webhook token.** Inbound webhooks are refused (`401`) until `inbound_webhook.token` is set in `config.yaml`. A request is accepted when either
+
+- the URL carries `?token=<token>`, or
+- the header `X-Hub-Signature-256: sha256=<HMAC-SHA256 of the raw body, keyed with the token>` matches.
+
+Optionally send `X-Webhook-Timestamp: <unix seconds>`. The timestamp must be within 5 minutes of server time, and the same token + timestamp + body combination is accepted only once (replay protection).
+
+```bash
+BODY='{"host":"web01","plugin":"disk_full","message":"Disk 95 %","severity":"high"}'
+TS=$(date +%s)
+SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_TOKEN" -r | cut -d' ' -f1)
+curl -X POST https://sentinel.example.com/api/inbound/webhook \
+  -H "Content-Type: application/json" \
+  -H "X-Webhook-Timestamp: $TS" -H "X-Hub-Signature-256: sha256=$SIG" \
+  -d "$BODY"
+```
+
+Severities `critical` and `error` go to the security channel, everything else to the agent channel.
+
+### Public endpoints
+
+| Method | Path | Credential | Description |
+|---|---|---|---|
+| GET | `/status` | login | Service status page (HTML, `?lang=cs\|en`): overall state, state per category, agents online, 24 h trend. Login required since v2026.12.104 |
+| GET | `/status.json` | login or API key | The same data as JSON |
+| GET | `/metrics` | `?token=<prometheus.scrape_token>` or a session | Prometheus metrics |
+| GET | `/manifest.webmanifest` | none | Web app manifest (instance name, icons) |
+| GET | `/sw.js` | none | Service worker; caches only versioned static files, never pages or API responses |
+
+`/metrics` exports `sentinel_info`, `sentinel_active_issues_total{channel}`, `sentinel_agent_online{host}` and `sentinel_telemetry_<category>{type,host}` (latest value of each metric from the last 2 hours).
+
+## Examples
+
+### `GET /api/v1/issues`
+
+```bash
+curl -H "X-API-Key: $SENTINEL_KEY" \
+  "https://sentinel.example.com/api/v1/issues?include_ignored=1"
+```
+
+```json
+{
+  "status": "ok",
+  "issues": [
+    {
+      "key": "AGENT|web01|agent_storage_capacity_monitor",
+      "status": "active",
+      "ignored": false,
+      "first_seen": "2026-12-01T08:12:40+00:00",
+      "firstSeen": "2026-12-01T08:12:40+00:00",
+      "occurrence_count": 412,
+      "occurrenceCount": 412,
+      "plugin_name": "agent_storage_capacity_monitor",
+      "pluginName": "agent_storage_capacity_monitor",
+      "db_severity": "medium",
+      "dbSeverity": "medium",
+      "acknowledged_by": "",
+      "snoozed_until": "",
+      "channel_type": "agent",
+      "channelType": "agent",
+      "last_seen": "2026-12-07T09:30:02+00:00",
+      "lastSeen": "2026-12-07T09:30:02+00:00",
+      "missing_count": 0,
+      "missingCount": 0,
+      "host": "web01",
+      "cluster": "HOME",
+      "log_file": "agent_storage_capacity_monitor",
+      "logFile": "agent_storage_capacity_monitor",
+      "last_line": "/var is 91 % full",
+      "lastLine": "/var is 91 % full",
+      "severity": "WARNING"
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `first_seen` | When the finding was first recorded — the basis for its age |
+| `occurrence_count` | How many times it was confirmed (grows with every report, so it measures duration rather than recurrence) |
+| `plugin_name` | Detector name; `log_file` carries the same value for compatibility |
+| `db_severity` | **Real** severity from the database: `critical`, `high`, `medium`, `low` or empty |
+| `seznam` | Which list the finding belongs to — `security`, `root`, `agent`, `infra` or `rt` — decided by the same classifier as the top bar and the finding windows (`channel_type` alone does not recognise RT tickets) |
+| `acknowledged_by`, `snoozed_until` | Who acknowledged it; until when it is snoozed |
+| `ignored` | Whether the key is on the ignore list |
+| `severity` | Derived from the channel only (`CRITICAL` for security and root, otherwise `WARNING`), kept for the mobile app. Sort by `db_severity` |
+
+Every field also has a camelCase twin (`firstSeen`, `channelType` …) that the mobile app reads. Without `include_ignored` (values `1`, `true`, `yes`) ignored findings are left out, as in older versions.
+
+### Agent ingest
+
+```http
+POST /api/v1/agent/ingest
+Authorization: Bearer <agent token>
+Content-Type: application/json
+
+{
+  "timestamp": "2026-12-07T09:30:00+00:00",
+  "hostname": "web01",
+  "agent_version": "2026.12.035",
+  "os_name": "Debian GNU/Linux 12 (bookworm)",
+  "os_id": "debian",
+  "events": [
+    {"plugin": "agent_storage_capacity_monitor", "status": "WARNING",
+     "severity": "medium", "message": "/var is 91 % full"},
+    {"plugin": "agent_service_monitor", "status": "OK", "message": "all services running"}
+  ],
+  "metrics": {"disk_pct:/var": 91.0, "agent_cycle_sec": 1.4},
+  "ai_sessions": []
+}
+```
+
+```json
+{"status": "success", "processed": 2}
+```
+
+- Every event becomes the finding `AGENT|<hostname>|<plugin>`. Status `OK` or `RESOLVED` closes it; a finding the agent stops reporting is closed automatically.
+- `metrics` is stored as telemetry and checked against per-agent thresholds. `ai_sessions` (also an empty list) updates the AI session inventory.
+- During maintenance mode the heartbeat is updated but findings are not stored.
+- The response may carry `issued_token` (see auto-registration). There is no remote config push: the agent's configuration is managed by its package and your configuration management.
+- **Compression.** A body sent with `Content-Encoding: gzip` (agent option `sentinel_api.gzip: true`) is decompressed; the decompressed size is limited to 16 MB (`413` above it).
+- **Partial reports.** A payload with `"partial": true`, or any payload from a device of category `alert` or `hw`, carries single events rather than the full state, so findings missing from it are **not** closed.
+- **Announced stop.** A payload `{"hostname": "web01", "stopping": {"reason": "..."}}` (sent by the agent on SIGTERM) only records the stop time and reason; nothing else in it is processed. If the agent does not come back before its heartbeat timeout, the `agent_offline` finding says it was stopped.
+- **Auto-registration.** With `auto_register_token` set, a request authenticated with that shared token registers a **new** hostname and the response returns `issued_token`, which the agent stores and uses from then on. For an already registered host the shared token works only until the host first reports with its own token.
+- Errors: `401` (missing hostname or token, wrong token), `400` (body is not an object), `429` (rate limit).
+
+### `GET /api/status_check`
+
+```json
+{
+  "version": "2026.12.070",
+  "issues": 3,
+  "agent_issues": 5,
+  "root_issues": 0,
+  "security_issues": 1,
+  "rt_issues": 0,
+  "rt_enabled": false,
+  "ai_sessions": 2,
+  "overwatch_nodes": 0,
+  "overwatch_bad": 0,
+  "pending": 1,
+  "rag_ready": true,
+  "queue_depth": 0,
+  "mqtt_enabled": false,
+  "mqtt_connected": false,
+  "teams_enabled": true
+}
+```
+
+Counts exclude ignored findings and use the same sorting as the finding windows. `root_issues` is counted only for superadmins and `read:root` keys; for others it is `0`. `rt_issues` is the ticket-system count, `overwatch_*` the cluster status ingest.
+
+## Socket.IO events
+
+The web interface connects to `/socket.io/` (polling with upgrade to WebSocket). The connection requires the same credentials as the REST API; without them it is refused:
+
+| Credential | How to send it |
+|---|---|
+| Browser session | the `session` cookie, sent by the browser automatically |
+| API key | `X-API-Key` header, or the Socket.IO auth payload `{"api_key": "<key>"}` for clients that cannot set headers |
+| HTTP Basic | `Authorization: Basic …` header |
+
+Only same-origin requests are accepted. When a client on another origin must connect, list its origin in `socketio_allowed_origins` in `config.yaml` (read at startup, see [Configuration](../admin/configuration.md)).
+
+| Event (server → client) | Payload | When |
+|---|---|---|
+| `new_alert` | `{key, channel, status}` | An agent reported a finding (any status) |
+| `new_alert` | `{type: "new_action", text}` | A new action was proposed |
+| `new_issue` | `{type, key, host, last_line, channel_type, severity, plugin}` | A new finding was created (not on later confirmations). Sent to every logged-in connection; findings of the ROOT channel only to superadmin connections |
+| `ai_alert` | `{key, host, plugin, message, acted, ts}` | An agent detected AI tool use; `acted` is true only after processes were actually terminated |
+| `issue_resolved` | `{key, auto: true}` | An agent finding was closed because the agent stopped reporting it |
+| `api_watch_alert` | `{kind, ip, message}` | Suspicious API use, for example a watched credential |
+| `receive_private_msg` | the sender's payload | Private message for a room |
+
+| Event (client → server) | Payload | Effect |
+|---|---|---|
+| `join_private` | `{room_id}` | Join a room for private messages |
+| `ping_presence` | `{room_id, user}` | Mobile heartbeat, listed among connected clients |
+| `send_private_msg` | `{target, message, …}` | Forwarded as `receive_private_msg` to room `target`; only from an admin or superadmin connection, otherwise silently dropped |
+
+## Changes from the older API page
+
+The previous reference listed endpoints that do not exist on the current server. Use the replacements:
+
+| Listed before | Now |
+|---|---|
+| `POST /api/login` (JSON) | `POST /login` (form) and `POST /login/totp` |
+| `/healthz`, `/api/health`, `GET /api/status` | `GET /api/status_check` (authenticated) or `GET /status.json` (authenticated) |
+| `GET/DELETE /api/v1/issues/<key>`, `…/acknowledge`, `…/tag`, `…/comment`, `…/history` | `/api/issues/<key_b64>/…` endpoints above |
+| `POST /api/v1/issues/batch_analyse` | `POST /api/analyze/active_issues`, `POST /api/incidents/analyze` |
+| `/api/v1/agents`, `/api/v1/agents/<hostname>`, `/api/v1/agents/register` | `/api/agents/list`, `/api/agents/<hostname>/detail`, `/api/agents/register`, `/api/agents/delete` |
+| `POST /api/v1/actions/<id>/approve`, `/reject`, `GET …/output` | `…/execute`, `…/delete`, `POST /api/ssh/stream` |
+| `GET /api/analytics/changes_since_login` | `GET /api/analytics/changes_recent`, `/api/overview?since=` |
+| `GET /api/admin/backup/download`, `POST /api/admin/backup/s3` | `GET /api/export/db_backup`, `GET /api/config/backup` |
+| `GET /api/export/incidents`, `GET /api/export/telemetry` | `…/incidents.csv`, `…/telemetry.csv` |
+| `PUT /api/patterns/<id>` | `POST /api/patterns/<id>/toggle` |
+| Socket.IO `resolve`, `agent_status`, `telemetry_update`, `chat_message`, client `chat` | `new_alert`, `new_issue` (again since v2026.12.080), `issue_resolved`; chat goes over `POST /api/chat` |
+| API keys as `Authorization: Bearer` | `X-API-Key` header (Bearer is only for agent tokens) |
+| `POST /api/agents/<hostname>/config`, `config_update` in the ingest response | removed; agent configuration comes from the package and configuration management |

@@ -1,0 +1,745 @@
+# Reference API
+
+Tato stránka popisuje rozhraní HTTP a Socket.IO serveru Sentinel: jak se přihlásit, jakou roli který endpoint vyžaduje a co vracejí nejpoužívanější endpointy. Každá cesta, kterou server registruje, je v některé z tabulek níže. Popisy mají jeden řádek; zdrojem pravdy je kód cest v `sentinel/routes/`.
+
+!!! info "Související stránky"
+    Role a účty vysvětluje [Přístup a role](../admin/access.md), registraci agentů [Agenti](../admin/agents.md), odchozí kanály [Kanály notifikací](../admin/channels.md). Jak toto API volá webové rozhraní, popisuje [Frontend](frontend.md).
+
+## Základy
+
+Základní URL
+:   `https://sentinel.example.com` — server ve výchozím stavu poslouchá na portu `5050` a obvykle stojí za reverzní proxy s TLS.
+
+Formát
+:   JSON na vstupu i výstupu, pokud není uvedeno jinak. Některé pomocné endpointy UI vracejí fragmenty HTML (`{"html": "..."}`), exporty vracejí CSV, Markdown, HTML nebo YAML a streamovací endpointy Server-Sent Events.
+
+Klíče nálezů v cestě
+:   Endpointy s `<key_b64>` berou klíč nálezu (například `AGENT|web01|agent_disk_monitor`) zakódovaný v Base64. Výsledek URL-enkódujte, standardní Base64 může obsahovat `/`, `+` a `=`.
+
+Verze
+:   `version` v `/api/status_check` je **kalendářní** verzování `YYYY.MM.NNN`, ne semver. Počítadlo se každý měsíc nuluje, porovnávejte ji proto jako n-tici celých čísel. Prázdná hodnota znamená „neznámá“, ne „stará“.
+
+## Autentizace
+
+`requires_auth` ověřuje přístupové údaje v tomto pořadí: API klíč, relace prohlížeče, HTTP Basic. Co se shoduje první, určuje roli požadavku.
+
+| Metoda | Jak ji poslat | Typické použití | CSRF |
+|---|---|---|---|
+| API klíč | hlavička `X-API-Key: <klíč>` | Skripty, integrace, mobilní aplikace | není potřeba |
+| Cookie relace | cookie `session` z `POST /login` | Webové rozhraní | hlavička `X-CSRF-Token` u POST/PUT/DELETE/PATCH |
+| HTTP Basic | `Authorization: Basic …` | Záložní cesta pro lokální nebo LDAP účty | není potřeba |
+| Token agenta | `Authorization: Bearer <token agenta>` | Jen `/api/v1/agent/ingest` | není potřeba |
+| Token webhooku | `?token=` nebo podpis HMAC | Jen `/api/inbound/*` | není potřeba |
+
+```bash
+# API klíč (doporučeno pro skripty)
+curl -H "X-API-Key: $SENTINEL_KEY" https://sentinel.example.com/api/v1/issues
+
+# HTTP Basic (odmítnuto u účtů se zapnutým 2FA)
+curl -u alice:secret https://sentinel.example.com/api/status_check
+
+# Relace jako v prohlížeči: přihlášení formulářem, pak opakované použití cookie.
+# Požadavky měnící stav potřebují i CSRF token z <meta name="csrf-token"> hlavní stránky.
+curl -c jar.txt -d "username=alice&password=secret" https://sentinel.example.com/login
+curl -b jar.txt https://sentinel.example.com/api/status_check
+```
+
+Co je dobré vědět:
+
+- **`/api/login` neexistuje.** Přihlášení je HTML formulář `POST /login` (pole `username`, `password`). Se zapnutým 2FA server odpoví druhým formulářem a kód jde na `POST /login/totp` (pole `totp_code`).
+- Relace vyprší po `security.session_max_hours` (výchozí 12 h) bez ohledu na aktivitu. Superadmin může relaci zneplatnit (`DELETE /api/sessions/<id>`).
+- Roli změněnou superadminem dostane přihlášený uživatel do pěti minut; relace si roli z databáze načítá nejvýš jednou za 5 min.
+- HTTP Basic je odmítnuto u účtů se zapnutým TOTP — použijte webové přihlášení nebo API klíč.
+- Klientský klíč instance (`/var/lib/sentinel/client_api_key`, používá ho mobilní aplikace) odpovídá roli `superadmin`. Zacházejte s ním jako s heslem roota.
+- `ip_whitelist` v `config.yaml` umí omezit každou roli na rozsahy CIDR; požadavek odjinud dostane `403`.
+- Klíč posílejte v hlavičce, nikdy v URL. Jedinou výjimkou je `/api/logs/tail/…`, který kvůli streamovacím klientům přijímá i `?api_key=`.
+
+```mermaid
+sequenceDiagram
+    participant B as Prohlížeč
+    participant S as Skript
+    participant SV as Sentinel
+    participant DB as Databáze
+    B->>SV: POST /login (username, password)
+    SV->>DB: ověření lokálního účtu / LDAP, načtení role
+    alt TOTP zapnuto
+        SV-->>B: formulář TOTP
+        B->>SV: POST /login/totp (totp_code)
+    end
+    SV-->>B: Set-Cookie session (role, vznik, id relace)
+    B->>SV: POST /api/... + cookie + X-CSRF-Token
+    SV->>SV: relace zneplatněna? starší než session_max_hours? CSRF platné?
+    SV-->>B: 200 / 401 / 403
+    S->>SV: GET /api/v1/issues + X-API-Key
+    SV->>DB: verify_api_key -> scope
+    SV->>SV: scope -> role (+ viditelnost ROOT)
+    SV-->>S: 200 JSON / 401 (špatný klíč) / 429 (příliš mnoho špatných klíčů)
+```
+
+### Role a scopy
+
+Role od nejslabší: `viewer` < `operator` < `admin` < `superadmin`. V tabulkách níže **kdokoli** znamená libovolného přihlášeného volajícího (včetně čtecího klíče); **operator** znamená jakoukoli roli kromě `viewer`.
+
+API klíč nedědí roli uživatele, který ho vytvořil. Role se odvozuje ze **scope** klíče:
+
+| Scope | Role požadavku | Vidí kanál ROOT | Kdo ho smí vydat |
+|---|---|---|---|
+| `read` | `viewer` | ne | admin, superadmin |
+| `read:issues` | `viewer` | ne | admin, superadmin |
+| `read:root` | `viewer` | **ano** | admin, superadmin |
+| `write` | `admin` | ano | superadmin |
+| `write:actions` | `admin` | ano | superadmin |
+| `admin:users` | `superadmin` | ano | superadmin |
+| `admin` (starší) | `superadmin` | ano | superadmin |
+
+!!! warning "Kanál ROOT mizí potichu"
+    Se scopem `read` nebo `read:issues` nálezy z kanálu ROOT v odpovědích prostě chybějí — bez chyby a bez příznaku. Když je čtecí nástroj potřebuje vidět, použijte `read:root`. Neznámý scope spadne na `viewer`.
+
+Admin vidí a ruší jen klíče, které sám vytvořil; superadmin vidí všechny. Tajemství se vrací jen jednou, při vytvoření.
+
+### Chyby a limity
+
+| Stav | Význam |
+|---|---|
+| `400` | Neplatný parametr nebo tělo (`{"error": "..."}`) |
+| `401` | Nepřihlášeno. Požadavky s `X-Requested-With: XMLHttpRequest` dostanou JSON, ostatní přesměrování na `/login` |
+| `403` | Přihlášeno, ale role nestačí, chybí CSRF token (hlavička `X-CSRF-Error: 1`), IP je zablokovaná nebo mimo `ip_whitelist` |
+| `404` | Neznámý objekt nebo vypnutá funkce (například `/api/autonomy`, `/status`) |
+| `429` | Překročen limit |
+| `500` | Chyba serveru, `{"error": "..."}` |
+
+| Limit | Výchozí | Klíč configu |
+|---|---|---|
+| Příjem od agentů (`/api/v1/agent/ingest`, `/api/v1/ingest/bulk`) | 120 požadavků/min na IP | `security.rate_limit_ingest` |
+| Chat (`/api/chat`, `/api/chat/stream`) | 60 požadavků/min na IP | `security.rate_limit_chat` |
+| Nahrání souboru (`/api/upload_file`) | 10 požadavků/min na IP | `security.rate_limit_upload` |
+| Neplatné API klíče | 20 za minutu na IP, pak `429` | — |
+| Neúspěšná přihlášení | 5 pokusů, pak je IP na 300 s zablokovaná | `security.login_max_attempts`, `security.login_ban_time` |
+
+Adresy v `security.whitelist` limity ani blokace nepostihují.
+
+## Endpointy
+
+### Přihlášení, relace a 2FA
+
+| Method | Path | Role | Popis |
+|---|---|---|---|
+| GET | `/` | kdokoli | Webové rozhraní (HTML) |
+| GET, POST | `/login` | veřejné | Přihlašovací formulář; POST s `username`, `password` |
+| POST | `/login/totp` | veřejné | Druhý krok přihlášení s `totp_code` (chráněno proti hádání) |
+| GET | `/logout` | veřejné | Ukončí relaci a přesměruje na `/login` |
+| GET | `/api/2fa/status` | kdokoli | Stav 2FA přihlášeného uživatele |
+| POST | `/api/2fa/setup` | kdokoli | Nové tajemství TOTP, provisioning URI a QR kód (base64 PNG) |
+| POST | `/api/2fa/enable` | kdokoli | Zapne 2FA po ověření prvního kódu |
+| POST | `/api/2fa/disable` | kdokoli / admin | Vypne vlastní 2FA s platným `code`; admin smí předat `username` jiného uživatele |
+
+### Nálezy (issues)
+
+| Method | Path | Role | Popis |
+|---|---|---|---|
+| GET | `/api/v1/issues` | kdokoli | Aktivní nálezy jako JSON se surovými poli z DB; `?include_ignored=1` přidá ignorované (viz příklad níže) |
+| GET | `/api/issues/meta` | kdokoli | Kanály, detektory a stavy, které se mezi aktivními nálezy vyskytují |
+| GET | `/api/modal_issues/<channel>` | kdokoli | Vykreslené karty nálezů jednoho kanálu (fragment HTML); ROOT jen pro adminy |
+| POST | `/api/issues/reorder` | kdokoli | Uloží vlastní pořadí karet v kanálu (`channel`, `order`) |
+| GET | `/api/issues/triage` | kdokoli | Nálezy seřazené pro třídění |
+| GET | `/api/issues/history` | kdokoli | Vyřešené nálezy (historie) |
+| GET | `/api/issues/ignored` | kdokoli | Ignorované klíče |
+| GET | `/api/issues/with_deps` | kdokoli | Nálezy s deklarovanou závislostí (pro graf závislostí) |
+| GET | `/api/issues/comment_counts` | kdokoli | Počet komentářů u každého nálezu |
+| GET | `/api/issues/<key_b64>/detail` | kdokoli | Nález s celou časovou osou; nálezy ROOT vyžadují admina nebo `read:root` |
+| GET | `/api/issues/<key_b64>/timeline` | kdokoli | Starší časová osa (jen komentáře a akce) |
+| GET | `/api/issues/<key_b64>/incident_timeline` | kdokoli | Chronologie poskládaná ze všech zdrojů |
+| GET | `/api/issues/<key_b64>/markdown` | kdokoli | Nález jako Markdown ke zkopírování |
+| GET | `/api/issues/<key_b64>/postmortem` | kdokoli | Postmortem v Markdownu vygenerovaný modelem |
+| GET | `/api/issues/<key_b64>/similar` | kdokoli | Podobné historické nálezy (textová podobnost) |
+| GET | `/api/issues/<key_b64>/changes` | kdokoli | Co se změnilo těsně před vznikem nálezu |
+| GET | `/api/issues/<key_b64>/telemetry_context` | kdokoli | Telemetrie kolem okamžiku nálezu (bez volání modelu) |
+| GET | `/api/issues/<key_b64>/runbook` | kdokoli | Runbook složený z ověřených oprav |
+| GET | `/api/issues/<key_b64>/fix_attempts` | kdokoli | Zaznamenané zásahy a zda zabraly |
+| GET, POST, DELETE | `/api/issues/<key_b64>/depends` | kdokoli / admin / admin | Čtení, přidání nebo odebrání závislosti na jiném nálezu |
+| GET | `/api/issues/<key_b64>/blocked_by` | kdokoli | Nálezy, které na tomto závisejí |
+| GET | `/api/issues/<key_b64>/comments` | kdokoli | Komentáře |
+| POST | `/api/issues/<key_b64>/comments` | kdokoli | Přidá komentář |
+| DELETE | `/api/issues/comments/<comment_id>` | admin | Smaže komentář |
+| GET | `/api/issues/<key_b64>/tags` | kdokoli | Štítky nálezu |
+| POST | `/api/issues/<key_b64>/tags` | admin | Přidá štítek |
+| DELETE | `/api/issues/tags/<tag_id>` | admin | Odebere štítek |
+| GET | `/api/issues/tags/all` | kdokoli | Všechny používané štítky |
+| GET | `/api/issues/tags/counts` | kdokoli | Počet nálezů u každého štítku |
+| POST | `/api/issues/<key_b64>/label_color` | admin | Nastaví barevný štítek karty |
+| POST | `/api/issues/<key_b64>/acknowledge` | admin | Potvrdí převzetí |
+| POST | `/api/issues/<key_b64>/unacknowledge` | admin | Zruší převzetí |
+| POST | `/api/issues/<key_b64>/resolve` | admin | Označí jako vyřešené člověkem; trvá-li problém, detektor ho založí znovu |
+| POST | `/api/issues/<key_b64>/recheck` | operator | Deterministicky ověří, zda nález ještě platí |
+| POST | `/api/issues/<key_b64>/ignore` | admin | Trvale ignorovat; vynucuje se při zakládání nálezů, takže se nevrátí |
+| DELETE | `/api/issues/<key_b64>/ignore` | admin | Zruší ignorování |
+| POST | `/api/issues/<key_b64>/delete` | admin | Smaže nález |
+| DELETE | `/api/issues/<key_b64>/delete` | admin | Smaže nález (tvar REST) |
+| POST | `/api/issues/delete_all/<channel>` | admin | Smaže všechny aktivní nálezy kanálu |
+| POST | `/api/issues/<key_b64>/severity` | admin | Přepíše závažnost |
+| POST | `/api/issues/<key_b64>/assign` | admin | Přiřadí uživateli |
+| POST | `/api/issues/<key_b64>/merge` | admin | Sloučí s jiným nálezem |
+| POST | `/api/issues/<key_b64>/false_positive` | admin | Z nálezu vytvoří pravidlo planého poplachu |
+| POST | `/api/issues/bulk_acknowledge` | admin | Převezme více nálezů |
+| POST | `/api/issues/bulk_severity` | admin | Nastaví závažnost více nálezům |
+| POST | `/api/issues/bulk_assign` | admin | Přiřadí více nálezů |
+| POST | `/api/issues/export_csv` | kdokoli | CSV vybraných nálezů |
+| POST | `/api/issues/snooze` | admin | Odloží na `hours` (1, 4, 24 nebo 72) |
+| POST | `/api/issues/unsnooze` | admin | Zruší odložení |
+| GET | `/api/ignored` | kdokoli | Ignorované nálezy: kdo, kdy a zda se ještě hlásí |
+| DELETE | `/api/ignored/<key_b64>` | admin | Odebere klíč ze seznamu ignorovaných |
+| GET | `/api/snooze/rules` | kdokoli | Pravidla odložení |
+| POST | `/api/snooze/rules` | admin | Přidá pravidlo odložení |
+| DELETE | `/api/snooze/rules/<rule_id>` | admin | Smaže pravidlo odložení |
+| POST | `/api/snooze/rules/<rule_id>/toggle` | admin | Zapne nebo vypne pravidlo odložení |
+| GET | `/api/suppress/rules` | kdokoli | Pravidla potlačení |
+| POST | `/api/suppress/rules` | admin | Přidá pravidlo potlačení |
+| DELETE | `/api/suppress/rules/<rule_id>` | admin | Smaže pravidlo potlačení |
+| GET | `/api/false_positives` | admin | Pravidla planých poplachů |
+| DELETE | `/api/false_positives/<fp_id>` | admin | Smaže pravidlo planého poplachu |
+| GET | `/api/incidents` | kdokoli | Aktivní nálezy seskupené do incidentů podle času vzniku (`window`, `min_size`); ROOT jen pro superadmina |
+| POST | `/api/incidents/analyze` | operator | Model ve skupině označí příčinu a následky (`incident_id` nebo `keys`) |
+| GET | `/api/overview` | kdokoli | Dlaždice přehledu, trend, heatmapa; `since=<čas ISO>` přidá, co přibylo a zmizelo |
+| GET | `/api/host/<hostname>` | kdokoli | Karta hostu: agent, aktivní nálezy, AI sezení, telemetrie za 24 h |
+| GET | `/api/hosts/<host>/profile` | kdokoli | Jak u tohoto stroje vypadá normální den |
+| GET | `/api/hosts/<host>/blast_radius` | kdokoli | Koho zasáhne výpadek tohoto stroje |
+| GET | `/api/channel-colors` | kdokoli | Barvy kanálů pro UI |
+| GET | `/api/alerts/host_heatmap` | kdokoli | Heatmapa nálezů host × čas |
+| GET | `/api/alerts/timeline` | kdokoli | Časová osa nálezů |
+| GET | `/api/search` | kdokoli | Fulltextové hledání v nálezech, agentech a wiki |
+| GET | `/api/root_audit` | admin | Audit relací roota (posledních N na server, aktivní vždy); také klíče `read:root`, stejně jako kanál ROOT |
+| GET | `/api/ai_sessions` | kdokoli | Zachycená sezení AI nástrojů; běžící vždy, ukončená se stropem na stroj |
+| GET | `/api/dashboard` | kdokoli | Počítadla a grafy dashboardu |
+| GET | `/api/get_status_html` | kdokoli | Blok stavu pro UI (fragment HTML) |
+
+### Analytika a reporty
+
+| Method | Path | Role | Popis |
+|---|---|---|---|
+| GET | `/api/analytics/resolution_time` | kdokoli | Průměrná doba řešení podle detektoru |
+| GET | `/api/analytics/slo` | kdokoli | Dostupnost a chybový rozpočet podle hostu |
+| GET | `/api/analytics/flapping` | kdokoli | Nejčastěji se vracející nálezy |
+| GET | `/api/analytics/alert_fatigue` | kdokoli | Statistika šumu podle detektoru |
+| GET | `/api/analytics/changes_recent` | kdokoli | Nové nálezy za poslední okno (výchozí 1 h) |
+| GET | `/api/analytics/forecast` | kdokoli | Lineární předpověď počtu nálezů |
+| GET | `/api/analytics/health_forecast` | kdokoli | Týdenní výhled, co se nejspíš pokazí příště |
+| GET | `/api/analytics/dependencies` | kdokoli | Odvozené vazby mezi stroji se zdrojem a jistotou |
+| GET | `/api/analytics/config_drift` | admin | Stroje, které se rozešly s většinou |
+| POST | `/api/analytics/docs_check` | kdokoli | Tvrzení v dokumentaci, která už neplatí |
+| GET | `/api/analytics/baseline` | kdokoli | Normál hostů, sezónnost, tichá místa |
+| GET | `/api/analytics/work_queue` | kdokoli | Fronta práce podle dopadu × jistoty |
+| GET | `/api/analytics/incident_patterns` | kdokoli | Společný jmenovatel, systémové problémy, kaskády |
+| GET | `/api/analytics/playbooks` | kdokoli | Postupy odvozené z ručních zásahů, které zabraly |
+| GET | `/api/analytics/degradation` | kdokoli | Metriky, které rostou, ale práh ještě nepřekročily |
+| GET | `/api/analytics/missing_signals` | kdokoli | Metriky, které přestaly chodit |
+| GET | `/api/analytics/false_alarms` | kdokoli | Nálezy, které se opakovaně vyřeší samy |
+| GET | `/api/fix_attempts/stats` | kdokoli | Kolik zásahů skutečně zabralo |
+| POST | `/api/fix_attempts/verify_now` | admin | Vyhodnotí zaznamenané zásahy hned |
+| GET | `/api/reports/monthly_trend` | kdokoli | Počty nálezů po měsících za 12 měsíců |
+| GET | `/api/reports/sla_compliance` | kdokoli | Podíl nálezů vyřešených v SLA |
+| GET | `/api/reports/plugin_efficiency` | kdokoli | Skutečné a plané poplachy podle detektoru |
+| POST | `/api/reports/capacity_plan` | kdokoli | Kapacitní plán z telemetrie napsaný modelem |
+| GET | `/api/health/history` | kdokoli | Historie zdraví instance |
+
+### Akce, autofix a SSH
+
+| Method | Path | Role | Popis |
+|---|---|---|---|
+| GET | `/api/v1/actions` | kdokoli | Navržené akce; ve výchozím stavu fronta ke schválení (pending a dry run) |
+| GET | `/api/v1/actions/<aid>/audit` | kdokoli | Audit životního cyklu jedné akce |
+| GET | `/api/actions/audit_log` | kdokoli | Audit všech akcí, od nejnovějších |
+| POST | `/api/v1/actions/<aid>/review` | admin | Označí akci dry run jako zkontrolovanou (bez spuštění) |
+| POST | `/api/v1/actions/<aid>/execute` | admin | Schválí a spustí |
+| POST | `/api/v1/actions/<aid>/update-command` | admin | Upraví příkaz před spuštěním |
+| POST | `/api/v1/actions/<aid>/delete` | admin | Zahodí návrh |
+| POST | `/api/actions/plan_context` | admin | Co o zásahu víme, než se spustí |
+| POST | `/api/issues/<key_b64>/analyze` | kdokoli | Pošle nález i konec jeho logu modelu; výsledek se uloží jako komentář |
+| POST | `/api/issues/<key_b64>/reanalyze` | admin | Spustí analýzu znovu |
+| POST | `/api/issues/<key_b64>/diagnose` | admin | Model navrhne diagnostické kroky jen pro čtení z pevného katalogu |
+| POST | `/api/issues/<key_b64>/diagnose/run` | admin | Spustí schválené kroky a nechá model vyhodnotit výstup |
+| POST | `/api/issues/<key_b64>/remediation_plan` | kdokoli | Žebřík zásahů od pozorování po tvrdý restart |
+| POST | `/api/issues/<key_b64>/causal_chain` | kdokoli | Strom příčina → následek |
+| POST | `/api/issues/<key_b64>/hypotheses` | kdokoli | Více hypotéz s pravděpodobností |
+| POST | `/api/issues/<key_b64>/fix_attempt` | admin | Zaznamená zásah; ověří se zhruba za 15 min |
+| GET | `/api/v1/allowed-commands` | kdokoli | Povolené příkazy (allowlist) |
+| POST | `/api/v1/allowed-commands` | admin | Přidá pravidlo allowlistu |
+| PUT | `/api/v1/allowed-commands/<rid>` | admin | Upraví pravidlo |
+| DELETE | `/api/v1/allowed-commands/<rid>` | admin | Smaže pravidlo |
+| GET | `/api/v1/allowed-commands/export` | admin | Stáhne allowlist jako JSON |
+| POST | `/api/v1/allowed-commands/import` | admin | Nahraje allowlist (`merge` nebo `replace`) |
+| GET | `/api/allowlist/auto_execute_suggestions` | admin | Pravidla s prokázanou úspěšností, kandidáti na příznak Auto-execute (ten jen zaznamená shodu, nikdy nic nespustí) |
+| POST | `/api/ssh/execute` | admin | Spustí jeden povolený příkaz přes SSH |
+| POST | `/api/ssh/stream` | admin | Totéž, výstup průběžně jako SSE |
+| POST | `/api/ssh/batch` | admin | Jeden příkaz na více hostech paralelně, výsledek pro každý host |
+| POST | `/api/ansible/run` | admin | Ověřený běh `ansible-playbook` na hostu |
+| GET | `/api/autonomy` | admin | Nastavení a historie autonomie (`limit`); `404`, když je autonomie vypnutá |
+
+### Agenti a satelity
+
+| Method | Path | Role | Popis |
+|---|---|---|---|
+| GET | `/api/agents/list` | kdokoli | Registrovaní agenti (nikdy tokeny) s `cluster` a `issues: {count, worst}`; ROOT se počítá jen adminům |
+| GET | `/api/agents/detail` | kdokoli | Skupiny agentů pro filtry |
+| GET | `/api/agents/<hostname>/detail` | kdokoli | Detail agenta |
+| GET | `/api/agents/<hostname>/issues` | kdokoli | Aktivní nálezy agenta |
+| GET | `/api/agents/<hostname>/telemetry` | kdokoli | Řady telemetrie agenta |
+| GET | `/api/agents/<hostname>/health_score` | kdokoli | Souhrnné zdraví 0–100 |
+| GET | `/api/agents/<hostname>/health-score-legacy` | kdokoli | Starší skóre zdraví s rozpadem |
+| GET | `/api/agents/<hostname>/health_history` | kdokoli | Denní počty nálezů (minigraf) |
+| GET | `/api/agents/health` | kdokoli | Zdraví všech agentů |
+| GET | `/api/agents/compare` | kdokoli | Telemetrie dvou agentů vedle sebe |
+| GET | `/api/agents/geomap` | kdokoli | Zeměpisná poloha agentů podle IP |
+| GET | `/api/topology/data` | kdokoli | Uzly a hrany pro graf topologie |
+| POST | `/api/agents/register` | superadmin | Zaregistruje nebo upraví agenta, vrátí jeho token |
+| POST | `/api/agents/delete` | superadmin | Odebere agenta |
+| POST | `/api/agents/<hostname>/regenerate-token` | superadmin | Nový token jednoho agenta |
+| POST | `/api/agents/rotate_all_tokens` | superadmin | Nové tokeny všech agentů |
+| POST | `/api/agents/ignore_offline` | admin | Nehlásit agenta jako offline |
+| POST | `/api/agents/<hostname>/maintenance` | admin | Režim údržby (`minutes` nebo `clear`); nálezy se mezitím neukládají |
+| POST | `/api/agents/group/<group_name>/maintenance` | admin | Údržba celé skupiny |
+| POST | `/api/agents/<hostname>/group` | admin | Nastaví skupinu agenta |
+| POST | `/api/agents/<hostname>/notes` | admin | Uloží poznámky |
+| GET | `/api/agents/<hostname>/labels` | kdokoli | Štítky |
+| POST | `/api/agents/<hostname>/labels` | admin | Nastaví štítky |
+| GET | `/api/agents/<hostname>/heartbeat-timeout` | kdokoli | Časový limit heartbeatu agenta |
+| POST | `/api/agents/<hostname>/heartbeat-timeout` | admin | Nastaví časový limit heartbeatu |
+| GET | `/api/agents/<hostname>/thresholds` | kdokoli | Prahy metrik agenta |
+| POST | `/api/agents/<hostname>/thresholds` | admin | Přidá práh |
+| DELETE | `/api/agents/thresholds/<tid>` | admin | Smaže práh |
+| POST | `/api/agents/<hostname>/ping` | admin | Ping / test portu ze serveru |
+| POST | `/api/agents/<hostname>/packages` | admin | Nainstalované balíčky přes SSH |
+| POST | `/api/agents/<hostname>/cve_scan` | admin | Čekající bezpečnostní aktualizace přes SSH |
+| POST | `/api/agents/<hostname>/hw_metrics` | admin | Síť, GPU, SMART a UPS přes SSH |
+| GET | `/api/agents/<hostname>/scheduled_actions` | admin | Plánované akce pro host |
+| GET | `/api/agents/<hostname>/ssh_history` | admin | Příkazy SSH spuštěné proti hostu |
+| GET | `/api/agents/<hostname>/ssh_history/<record_id>` | admin | Úplný výstup jednoho záznamu SSH |
+| GET | `/api/agents/<hostname>/ssh_keys` | admin | Uložené klíče hostu (known_hosts) |
+| POST | `/api/agents/<hostname>/ssh_keys/rescan` | admin | Znovu načte klíč hostu |
+| DELETE | `/api/agents/<hostname>/ssh_keys` | admin | Smaže uložený klíč hostu |
+| GET | `/api/sentinel-alerts/list` | kdokoli | Registrované instance sentinel-alert a jejich stav |
+| POST | `/api/sentinel-alert/<hostname>/revoke-token` | superadmin | Nový token instance sentinel-alert |
+| POST | `/api/sentinel-alert/<hostname>/set-url` | admin | Nastaví URL webového rozhraní instance sentinel-alert |
+| GET | `/api/sentinel-hw/list` | kdokoli | Registrované hardwarové jednotky |
+| POST | `/api/sentinel-hw/register` | superadmin | Zaregistruje hardwarovou jednotku |
+| POST | `/api/sentinel-hw/<hostname>/revoke-token` | superadmin | Nový token hardwarové jednotky |
+| GET | `/api/sentinel-hw/<hostname>/live` | kdokoli | Živá data jednotky, přes server jako proxy |
+| POST | `/api/sentinel-hw/<hostname>/delete` | superadmin | Odebere hardwarovou jednotku |
+| GET | `/api/overwatch/summary` | kdokoli | Souhrn stavu uzlů clusteru (z příjmu stavu clusteru) |
+| GET | `/api/overwatch/nodes` | kdokoli | Uzly clusteru (`cluster`, `jen_vadne=1` jen vadné, `limit`) |
+
+### Notifikace a integrace
+
+Osobní nastavení notifikací mají `admin` a `superadmin`; ostatní role dostanou `403`.
+
+| Method | Path | Role | Popis |
+|---|---|---|---|
+| GET | `/api/me/notify` | admin | Vaše cíle, kategorie, minimální závažnost, tichý režim, reporty a stavy detektorů. ID webhooku se nikdy nevrací |
+| POST | `/api/me/notify` | admin | Uloží vaše nastavení |
+| GET | `/api/me/notify/detectors` | admin | Detektory podle kategorií pro nastavení po detektorech |
+| POST | `/api/me/notify/test` | admin | Testovací zpráva na jeden z vašich cílů (`target`) |
+| GET | `/api/notify_log` | admin | Odeslané notifikace (`failed=1`, `limit`); superadmin smí předat `all=1` |
+| GET | `/api/integrations/<name>/status` | kdokoli | Stav `teams`, `mqtt` nebo `smtp` |
+| POST | `/api/integrations/<name>/toggle` | admin | Zapne/vypne `teams` nebo `mqtt` |
+| POST | `/api/integrations/<name>/save` | admin | Uloží nastavení integrace do paměti i `config.yaml` |
+| POST | `/api/integrations/<name>/test` | admin | Pošle skutečnou testovací zprávu |
+| GET | `/api/webhooks/deliveries` | admin | Historie doručení odchozích webhooků |
+| GET | `/api/rt/tickets` | kdokoli | Tikety z tiketového systému (je-li nastaven) |
+| POST | `/api/rt/comment` | operator | Komentář k tiketu |
+| POST | `/api/rt/take` | operator | Převzetí tiketu |
+| POST | `/api/rt/status` | operator | Změna stavu tiketu |
+
+### Predikce a telemetrie
+
+| Method | Path | Role | Popis |
+|---|---|---|---|
+| GET | `/api/predictions/overview` | kdokoli | Co nastane, co se mění, kolik je stabilních (`horizon`, `host`, `lang`) |
+| GET | `/api/predictions/host` | kdokoli | Denní řady jednoho stroje a odhad (`host`, `days`, `lang`) |
+| GET | `/api/predictions` | kdokoli | Starší seznam predikcí |
+| GET | `/api/predictions/capacity` | kdokoli | Čas do zaplnění disku/RAM z lineárního trendu |
+| GET | `/api/predictions/capacity_context` | kdokoli | Co růst pohání |
+| POST | `/api/predictions/toggle_hidden` | admin | Skryje nebo zobrazí metriku v predikcích |
+| POST | `/api/predictions/reset_hidden` | admin | Znovu zobrazí všechny skryté metriky |
+| POST | `/api/telemetry/compare` | kdokoli | Porovná výchozí okno s aktuálním |
+
+### AI, chat a znalostní báze
+
+| Method | Path | Role | Popis |
+|---|---|---|---|
+| POST | `/api/chat` | kdokoli | Zpráva nebo příkaz chatu (`message`); příkazy jen pro adminy odpoví nižším rolím odmítnutím |
+| POST | `/api/chat/stream` | kdokoli | Odpověď modelu průběžně jako SSE |
+| POST | `/api/analyze/active_issues` | admin | Souhrn aktivních nálezů od modelu |
+| POST | `/api/analyze/correlate` | admin | Korelace aktivních nálezů modelem |
+| POST | `/api/analyze/trend_report` | kdokoli | Report trendů |
+| POST | `/api/analyze/auto_clusters` | kdokoli | Algoritmické seskupení, volitelně pojmenované modelem |
+| GET | `/api/analyze/daily_digest` | kdokoli | Poslední denní souhrn |
+| POST | `/api/analyze/daily_digest` | admin | Vygeneruje souhrn hned |
+| POST | `/api/analyze/infra_joke` | kdokoli | Vtip o aktuálním stavu ze šablon |
+| GET | `/api/analyze/infra_joke_log` | kdokoli | Posledních 20 vtipů |
+| POST | `/api/correlate` | admin | Porovná cizí časovou osu útoku (soubor nebo text) s tím, co Sentinel zaznamenal |
+| POST | `/api/correlate/explain` | admin | Shrnutí této korelace modelem |
+| POST | `/api/analyze_single_file` | kdokoli | Analýza jednoho logu |
+| POST | `/api/analyze_group_complex` | kdokoli | Analýza skupiny logů |
+| POST | `/api/set_active_log` | kdokoli | Zvolí log, se kterým chat pracuje |
+| POST | `/api/upload_file` | kdokoli | Nahraje soubor k analýze (s limitem) |
+| GET | `/api/logs/list` | kdokoli | Soubory v adresáři logů |
+| GET, POST | `/api/logs/view` | kdokoli | Obsah jednoho logu (`filename`) |
+| GET | `/api/logs/tail/<filename>` | kdokoli | Konec logu |
+| POST | `/api/ai/feedback` | kdokoli | Hodnocení odpovědi |
+| GET | `/api/ai/feedback/stats` | kdokoli | Podíl užitečných odpovědí |
+| GET | `/api/ai/runtime_stats` | kdokoli | Cache, rozpočet tokenů a nekonzistence |
+| GET | `/api/ai/token_stats` | kdokoli | Denní statistika tokenů za 30 dní |
+| POST | `/api/ai/explain_block` | kdokoli | Proč byl příkaz zablokován a co použít místo něj |
+| GET | `/api/ai/allowlist_suggestions` | admin | Příkazy, které model navrhuje opakovaně a jsou bezpečné |
+| GET | `/api/ai/audit` | admin | Co model dostal, co vrátil a co se stalo |
+| POST | `/api/ai/eval/run` | admin | Spustí sadu testů modelu na pozadí |
+| GET | `/api/ai/eval/results` | kdokoli | Poslední běhy testů |
+| GET | `/api/ai/evals/from_incidents` | admin | Testy vygenerované z ověřených oprav |
+| GET | `/api/ai/training_export` | admin | Dvojice nález → ověřená oprava |
+| GET | `/api/ai/kb/export` | admin | Export naučené znalostní báze |
+| POST | `/api/ai/kb/import` | superadmin | Import znalostní báze (ověřuje formát i kontrolní součet) |
+| GET | `/api/prompts` | admin | Aktuální prompty |
+| PUT | `/api/prompts/<name>` | admin | Vytvoří nebo přepíše prompt |
+| DELETE | `/api/prompts/<name>` | admin | Smaže přepsání promptu |
+| GET | `/api/benchmark/models` | kdokoli | Modely, které nabízí endpoint modelu |
+| POST | `/api/benchmark/run` | admin | Benchmark modelů |
+| GET | `/api/ai/overview` | admin | Okno AI: režim, model, stav brány a jejích backendů |
+| POST | `/api/ai/gateway` | superadmin | Uloží `ai_gateway` (`enabled`, `url`, `api_key` jen pro zápis, `clear_api_key`) |
+| POST | `/api/ai/gateway/test` | superadmin | Otestuje bránu: `/health` a seznam modelů |
+| GET | `/api/queue/details` | kdokoli | Běžící požadavky a úlohy ve frontě |
+| DELETE | `/api/queue/<item_id>` | admin | Zruší úlohu ve frontě |
+| POST | `/api/queue/workers` | admin | Počet workerů |
+| GET | `/api/kb/files` | kdokoli | Soubory znalostní báze |
+| GET | `/api/kb/search` | kdokoli | Fulltext v souborech znalostní báze |
+| POST | `/api/kb/upload` | admin | Nahraje soubor |
+| POST | `/api/kb/delete` | admin | Smaže soubor |
+| POST | `/api/kb/reindex` | admin | Přeindexuje znalostní bázi |
+| POST | `/api/rag/reindex` | admin | Znovu sestaví vektorový index |
+| GET | `/api/rag/status` | kdokoli | Stav indexu |
+| GET | `/api/rag/info` | kdokoli | Podrobnosti indexu |
+| GET | `/api/runbooks` | kdokoli | Runbooky |
+| GET | `/api/runbooks/<issue_type_b64>` | kdokoli | Runbook pro typ nálezu |
+| POST | `/api/runbooks/generate` | admin | Vygeneruje runbook modelem |
+| DELETE | `/api/runbooks/<rb_id>` | admin | Smaže runbook |
+| GET | `/api/wiki` | kdokoli | Stránky wiki |
+| GET | `/api/wiki/<slug>` | kdokoli | Jedna stránka wiki |
+| POST | `/api/wiki` | admin | Uloží stránku wiki |
+| DELETE | `/api/wiki/<slug>` | admin | Smaže stránku wiki |
+| GET | `/api/comments/templates` | kdokoli | Šablony komentářů |
+| POST | `/api/comments/templates` | admin | Přidá šablonu |
+| DELETE | `/api/comments/templates/<tid>` | admin | Smaže šablonu |
+
+### Uživatelé, role, API klíče a relace
+
+| Method | Path | Role | Popis |
+|---|---|---|---|
+| GET | `/api/users/roles` | superadmin | Uživatelé s rolí a auditem (`auth_source`, `last_login`, `login_count`, `online_seconds` …) |
+| POST | `/api/users/roles` | superadmin | Nastaví roli (`username`, `role`: viewer, operator, admin, superadmin) |
+| DELETE | `/api/users/roles/<username>` | superadmin | Odebere uloženou roli |
+| GET | `/api/users/list` | kdokoli | Uživatelé pro výběr řešitele |
+| GET | `/api/apikeys` | admin | API klíče (admin jen vlastní, superadmin všechny). Jen metadata |
+| POST | `/api/apikeys` | admin | Vytvoří klíč `{name, scope, expires_at}`; `token` vrátí jen jednou |
+| DELETE | `/api/apikeys/<key_id>` | admin | Zruší klíč (admin jen vlastní) |
+| GET | `/api/sessions` | superadmin | Aktivní relace |
+| DELETE | `/api/sessions/<sid>` | superadmin | Zneplatní relaci |
+| GET | `/api/user/theme` | kdokoli | Váš motiv, předvolby a povolené proměnné |
+| POST | `/api/user/theme` | kdokoli | Uloží `{preset, custom}` |
+
+### Systém, konfigurace a pluginy
+
+| Method | Path | Role | Popis |
+|---|---|---|---|
+| GET | `/api/status_check` | kdokoli | Počítadla do hlavičky a `version` serveru (příklad níže) |
+| GET | `/api/connection/status` | kdokoli | Přehled spojení a serveru |
+| GET | `/api/sys_info` | kdokoli | Informace o systému |
+| GET | `/api/sys_monitor_html` | kdokoli | Blok monitoru systému (fragment HTML) |
+| GET | `/api/metrics` | kdokoli | Interní metriky pro UI: latence AI, připojení klienti |
+| GET | `/api/timezone/info` | kdokoli | Nastavené časové pásmo zobrazení |
+| POST | `/api/timezone/convert` | kdokoli | Převede čas UTC do pásma zobrazení |
+| GET | `/api/changelog` | kdokoli | Seznam změn |
+| GET | `/api/openapi.json` | kdokoli | Specifikace OpenAPI, sestavená z registrovaných cest |
+| GET | `/api/docs` | kdokoli | Swagger UI nad touto specifikací |
+| GET | `/api/config/view` | admin | Konfigurace s maskovanými tajemstvími |
+| GET | `/api/config/validate` | kdokoli | Varování ke konfiguraci |
+| GET | `/api/config/backup` | admin | Stáhne `config.yaml` |
+| POST | `/api/config/restore` | admin | Nahraje nový `config.yaml` (znovu se načte) |
+| POST | `/api/config/update` | admin | Změní hodnoty konfigurace |
+| GET | `/api/config/history` | admin | Snímky konfigurace |
+| GET | `/api/config/history/<sid>` | admin | Jeden snímek |
+| GET | `/api/config/history/diff` | admin | Rozdíl dvou snímků (`from`, `to`) |
+| GET | `/api/config/diff` | admin | Rozdíl běžící a uložené konfigurace |
+| POST | `/api/config/hash_password` | admin | Hash bcrypt hesla pro `config.yaml` |
+| POST | `/api/system/restart` | admin | Restartuje službu |
+| GET | `/api/system/errors` | admin | Poslední chyby serveru |
+| GET | `/api/system/ssh-config` | kdokoli | Nastavení SSH a otisk klíče |
+| POST | `/api/system/ssh-config` | admin | Změní nastavení SSH |
+| POST | `/api/system/ssh-key` | admin | Nahraje nový soukromý klíč SSH |
+| GET | `/api/system/ssh-pubkey` | kdokoli | Veřejný klíč pro `authorized_keys` |
+| POST | `/api/system/ssh-test` | admin | Otestuje SSH na host |
+| POST | `/api/system/logrotate` | admin | Spustí logrotate pro logy Sentinelu |
+| POST | `/api/system/test-url` | admin | Otestuje dostupnost URL |
+| POST | `/api/dns/check` | admin | Spustí kontrolu DNS hned |
+| GET, POST | `/api/admin/log_level` | admin | Přečte nebo změní úroveň logování za běhu |
+| GET | `/api/admin/db_stats` | admin | Velikost databáze a počty řádků |
+| GET | `/api/admin/audit_trail` | admin | Jednotný auditní záznam |
+| POST | `/api/admin/prune` | admin | Pročistí databázi hned |
+| POST | `/api/admin/aggregate_telemetry` | admin | Agreguje starou telemetrii hned |
+| GET | `/api/admin/security_check` | admin | Kontrola vlastních bezpečnostních hlaviček |
+| POST | `/api/admin/validate_url` | admin | Odmítne URL mířící na privátní adresy (kontrola SSRF) |
+| POST | `/api/plugins/reload` | admin | Znovu načte detektory |
+| POST | `/api/plugins/toggle` | admin | Zapne nebo vypne detektor |
+| POST | `/api/plugins/toggle_notify` | admin | Zapne/vypne notifikace detektoru |
+| GET | `/api/plugins/stats` | kdokoli | Statistika detektorů |
+| GET | `/api/plugins/graph` | kdokoli | Data grafu detektorů |
+| GET | `/api/plugins/<plugin_name>/log` | kdokoli | Poslední záznamy jednoho detektoru (`limit`) |
+| GET | `/api/patterns` | kdokoli | Vlastní detekční vzory |
+| POST | `/api/patterns` | admin | Přidá vzor |
+| POST | `/api/patterns/<pid>/toggle` | admin | Zapne nebo vypne vzor |
+| DELETE | `/api/patterns/<pid>` | admin | Smaže vzor |
+| POST | `/api/patterns/suggest` | admin | Model navrhne vzory z historických nálezů |
+| GET | `/api/patterns/unmatched` | admin | Řádky, které vypadají jako problém, ale nic je nezachytilo |
+| POST | `/api/patterns/unmatched/suggest` | admin | Model navrhne vzor pro takové řádky |
+| GET | `/api/docs/nav` | kdokoli | Menu vestavěné dokumentace (`lang=en`) |
+| GET | `/api/docs/page` | kdokoli | Jedna stránka dokumentace jako HTML (`slug`) |
+| GET | `/api/docs/search` | kdokoli | Hledání v dokumentaci (`q`) |
+| GET | `/api/docs/asset` | kdokoli | Obrázek nebo soubor odkazovaný ze stránky (`p`) |
+
+### Audit a forenzní analýza
+
+Všechny forenzní endpointy jsou jen pro admina. Okno je `hours`, nebo explicitní `since` / `until`.
+
+| Method | Path | Role | Popis |
+|---|---|---|---|
+| GET | `/api/forensics/summary` | admin | Statistika okna: hosty, aktéři, varování, histogram |
+| GET | `/api/forensics/timeline` | admin | Sloučená časová osa relací roota, nálezů, akcí, přihlášení a AI sezení |
+| GET | `/api/forensics/security-log` | admin | Trvalá bezpečnostní historie včetně rotovaných souborů |
+| GET | `/api/forensics/auto-response` | admin | Automatické reakce, provedené i odmítnuté |
+| GET | `/api/forensics/search` | admin | Jeden účet, IP nebo hostname napříč všemi zdroji (`q`) |
+| GET | `/api/forensics/export` | admin | Jeden export pro zprávu o incidentu |
+
+### Exporty
+
+| Method | Path | Role | Popis |
+|---|---|---|---|
+| GET | `/api/export/incidents.csv` | kdokoli | Nálezy jako CSV |
+| GET | `/api/export/incidents.md` | kdokoli | Nálezy jako Markdown |
+| GET | `/api/export/incidents.html` | kdokoli | Nálezy jako report HTML |
+| GET | `/api/export/telemetry.csv` | kdokoli | Telemetrie jako CSV |
+| GET | `/api/export/audit.csv` | admin | Audit jako CSV |
+| GET | `/api/export/grafana_dashboard.json` | kdokoli | Definice dashboardu pro Grafanu |
+| GET | `/api/export/prometheus_rules.yaml` | kdokoli | Pravidla alertů pro Prometheus z nastavení SLA a eskalací |
+| GET | `/api/export/db_backup` | superadmin | Záloha databáze |
+| GET | `/api/history` | kdokoli | Historie vydání serveru (`HISTORY.md`) |
+
+### Příjem dat a příchozí webhooky
+
+Tyto endpointy nepoužívají `requires_auth`; každý má vlastní přístupový údaj.
+
+| Method | Path | Přístupový údaj | Popis |
+|---|---|---|---|
+| POST | `/api/v1/agent/ingest` | `Authorization: Bearer <token agenta>` | Hlášení agenta: heartbeat, události, metriky, AI sezení (příklad níže) |
+| POST | `/api/v1/ingest/bulk` | token u každé položky | Až 100 hlášení agentů v jednom požadavku: `{"alerts": [{hostname, token, events}]}` |
+| POST | `/api/overwatch/ingest` | token agenta v `X-Overwatch-Token` (nebo `token` v těle) | Příjem stavu clusteru: zdraví uzlů po clusterech |
+| POST | `/api/ingest/windows` | `Authorization: Bearer <windows_ingest_key>` | Události z hostů s Windows (`host`, `events`) |
+| POST | `/api/inbound/webhook` | token webhooku | Obecný alert: `host`, `plugin`, `message`, `severity`, `status` (`resolved` ho uzavře) |
+| POST | `/api/inbound/grafana` | token webhooku | Alerty z Grafany (legacy i unified alerting) |
+| POST | `/api/inbound/alertmanager` | token webhooku | Prometheus Alertmanager |
+| POST | `/api/inbound/zabbix` | token webhooku | Webhook typu média Zabbix (plochý JSON) |
+
+**Token webhooku.** Příchozí webhooky se odmítají (`401`), dokud není v `config.yaml` nastaven `inbound_webhook.token`. Požadavek projde, když
+
+- URL nese `?token=<token>`, nebo
+- sedí hlavička `X-Hub-Signature-256: sha256=<HMAC-SHA256 surového těla s tokenem jako klíčem>`.
+
+Volitelně pošlete `X-Webhook-Timestamp: <unixové sekundy>`. Čas se nesmí od času serveru lišit o víc než 5 minut a stejná kombinace token + čas + tělo projde jen jednou (ochrana proti přehrání).
+
+```bash
+BODY='{"host":"web01","plugin":"disk_full","message":"Disk 95 %","severity":"high"}'
+TS=$(date +%s)
+SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_TOKEN" -r | cut -d' ' -f1)
+curl -X POST https://sentinel.example.com/api/inbound/webhook \
+  -H "Content-Type: application/json" \
+  -H "X-Webhook-Timestamp: $TS" -H "X-Hub-Signature-256: sha256=$SIG" \
+  -d "$BODY"
+```
+
+Závažnosti `critical` a `error` jdou do bezpečnostního kanálu, vše ostatní do kanálu agentů.
+
+### Veřejné endpointy
+
+| Method | Path | Přístupový údaj | Popis |
+|---|---|---|---|
+| GET | `/status` | přihlášení | Stránka stavu služeb (HTML, `?lang=cs\|en`): celkový stav, stav po kategoriích, agenti online, trend za 24 h. Od v2026.12.104 jen po přihlášení |
+| GET | `/status.json` | přihlášení nebo API klíč | Tatáž data jako JSON |
+| GET | `/metrics` | `?token=<prometheus.scrape_token>` nebo relace | Metriky pro Prometheus |
+| GET | `/manifest.webmanifest` | žádný | Manifest webové aplikace (název instance, ikony) |
+| GET | `/sw.js` | žádný | Service worker; cachuje jen verzované statické soubory, nikdy stránky ani odpovědi API |
+
+`/metrics` exportuje `sentinel_info`, `sentinel_active_issues_total{channel}`, `sentinel_agent_online{host}` a `sentinel_telemetry_<kategorie>{type,host}` (poslední hodnota každé metriky za 2 hodiny).
+
+## Příklady
+
+### `GET /api/v1/issues`
+
+```bash
+curl -H "X-API-Key: $SENTINEL_KEY" \
+  "https://sentinel.example.com/api/v1/issues?include_ignored=1"
+```
+
+```json
+{
+  "status": "ok",
+  "issues": [
+    {
+      "key": "AGENT|web01|agent_storage_capacity_monitor",
+      "status": "active",
+      "ignored": false,
+      "first_seen": "2026-12-01T08:12:40+00:00",
+      "firstSeen": "2026-12-01T08:12:40+00:00",
+      "occurrence_count": 412,
+      "occurrenceCount": 412,
+      "plugin_name": "agent_storage_capacity_monitor",
+      "pluginName": "agent_storage_capacity_monitor",
+      "db_severity": "medium",
+      "dbSeverity": "medium",
+      "acknowledged_by": "",
+      "snoozed_until": "",
+      "channel_type": "agent",
+      "channelType": "agent",
+      "last_seen": "2026-12-07T09:30:02+00:00",
+      "lastSeen": "2026-12-07T09:30:02+00:00",
+      "missing_count": 0,
+      "missingCount": 0,
+      "host": "web01",
+      "cluster": "HOME",
+      "log_file": "agent_storage_capacity_monitor",
+      "logFile": "agent_storage_capacity_monitor",
+      "last_line": "/var is 91 % full",
+      "lastLine": "/var is 91 % full",
+      "severity": "WARNING"
+    }
+  ]
+}
+```
+
+| Pole | Význam |
+|---|---|
+| `first_seen` | Kdy byl nález poprvé zaznamenán — základ pro jeho stáří |
+| `occurrence_count` | Kolikrát byl potvrzen (roste s každým hlášením, měří tedy spíš trvání než opakování) |
+| `plugin_name` | Jméno detektoru; `log_file` nese kvůli kompatibilitě tutéž hodnotu |
+| `db_severity` | **Skutečná** závažnost z databáze: `critical`, `high`, `medium`, `low` nebo prázdné |
+| `seznam` | Do kterého seznamu nález patří — `security`, `root`, `agent`, `infra` nebo `rt` — podle stejného třídiče jako horní lišta a okna nálezů (samotný `channel_type` RT tikety nepozná) |
+| `acknowledged_by`, `snoozed_until` | Kdo nález převzal; do kdy je odložený |
+| `ignored` | Zda je klíč na seznamu ignorovaných |
+| `severity` | Odvozená jen z kanálu (`CRITICAL` pro security a root, jinak `WARNING`), ponechaná kvůli mobilní aplikaci. Řaďte podle `db_severity` |
+
+Každé pole má i dvojče v camelCase (`firstSeen`, `channelType` …), které čte mobilní aplikace. Bez `include_ignored` (hodnoty `1`, `true`, `yes`) se ignorované nálezy vynechají, stejně jako ve starších verzích.
+
+### Příjem od agenta
+
+```http
+POST /api/v1/agent/ingest
+Authorization: Bearer <token agenta>
+Content-Type: application/json
+
+{
+  "timestamp": "2026-12-07T09:30:00+00:00",
+  "hostname": "web01",
+  "agent_version": "2026.12.035",
+  "os_name": "Debian GNU/Linux 12 (bookworm)",
+  "os_id": "debian",
+  "events": [
+    {"plugin": "agent_storage_capacity_monitor", "status": "WARNING",
+     "severity": "medium", "message": "/var is 91 % full"},
+    {"plugin": "agent_service_monitor", "status": "OK", "message": "all services running"}
+  ],
+  "metrics": {"disk_pct:/var": 91.0, "agent_cycle_sec": 1.4},
+  "ai_sessions": []
+}
+```
+
+```json
+{"status": "success", "processed": 2}
+```
+
+- Každá událost se stane nálezem `AGENT|<hostname>|<plugin>`. Stav `OK` nebo `RESOLVED` ho uzavře; nález, který agent přestane hlásit, se uzavře automaticky.
+- `metrics` se ukládá jako telemetrie a porovnává s prahy agenta. `ai_sessions` (i prázdný seznam) aktualizuje evidenci AI sezení.
+- V režimu údržby se heartbeat aktualizuje, ale nálezy se neukládají.
+- Odpověď může nést `issued_token` (viz automatická registrace). Vzdálené posílání configu neexistuje: konfiguraci agenta spravuje jeho balíček a vaše správa konfigurace.
+- **Komprese.** Tělo poslané s `Content-Encoding: gzip` (volba agenta `sentinel_api.gzip: true`) se rozbalí; velikost po rozbalení je omezena na 16 MB (nad ní `413`).
+- **Dílčí hlášení.** Hlášení s `"partial": true` a každé hlášení od zařízení kategorie `alert` nebo `hw` nese jednotlivé události, ne celý stav, takže nálezy, které v něm chybí, se **neuzavírají**.
+- **Ohlášené zastavení.** Hlášení `{"hostname": "web01", "stopping": {"reason": "..."}}` (agent ho posílá při SIGTERM) jen zapíše čas a důvod zastavení; nic jiného se z něj nezpracuje. Nevrátí-li se agent do vypršení limitu heartbeatu, nález `agent_offline` řekne, že byl zastaven.
+- **Automatická registrace.** Je-li nastaven `auto_register_token`, požadavek ověřený tímto sdíleným tokenem zaregistruje **nový** hostname a odpověď vrátí `issued_token`, který si agent uloží a dál používá. U už registrovaného stroje sdílený token platí jen do chvíle, kdy se stroj poprvé ohlásí vlastním tokenem.
+- Chyby: `401` (chybí hostname nebo token, špatný token), `400` (tělo není objekt), `429` (limit).
+
+### `GET /api/status_check`
+
+```json
+{
+  "version": "2026.12.070",
+  "issues": 3,
+  "agent_issues": 5,
+  "root_issues": 0,
+  "security_issues": 1,
+  "rt_issues": 0,
+  "rt_enabled": false,
+  "ai_sessions": 2,
+  "overwatch_nodes": 0,
+  "overwatch_bad": 0,
+  "pending": 1,
+  "rag_ready": true,
+  "queue_depth": 0,
+  "mqtt_enabled": false,
+  "mqtt_connected": false,
+  "teams_enabled": true
+}
+```
+
+Počty nezahrnují ignorované nálezy a třídí se stejně jako okna nálezů. `root_issues` se počítá jen superadminům a klíčům `read:root`; ostatním je `0`. `rt_issues` je počet z tiketového systému, `overwatch_*` z příjmu stavu clusteru.
+
+## Události Socket.IO
+
+Webové rozhraní se připojuje na `/socket.io/` (polling s přechodem na WebSocket). Spojení vyžaduje stejné přihlášení jako REST API; bez něj se odmítne:
+
+| Přihlášení | Jak ho poslat |
+|---|---|
+| Relace prohlížeče | cookie `session`, kterou prohlížeč pošle sám |
+| API klíč | hlavička `X-API-Key`, nebo auth payload Socket.IO `{"api_key": "<klíč>"}` pro klienty, kteří neumí nastavit hlavičky |
+| HTTP Basic | hlavička `Authorization: Basic …` |
+
+Přijímají se jen požadavky ze stejného původu. Musí-li se připojit klient z jiného původu, uveďte ho v `socketio_allowed_origins` v `config.yaml` (čte se při startu, viz [Konfigurace](../admin/configuration.md)).
+
+| Událost (server → klient) | Data | Kdy |
+|---|---|---|
+| `new_alert` | `{key, channel, status}` | Agent nahlásil nález (v jakémkoli stavu) |
+| `new_alert` | `{type: "new_action", text}` | Byla navržena nová akce |
+| `new_issue` | `{type, key, host, last_line, channel_type, severity, plugin}` | Vznikl nový nález (ne při dalších potvrzeních). Posílá se všem přihlášeným spojením; nálezy kanálu ROOT jen spojením superadminů |
+| `ai_alert` | `{key, host, plugin, message, acted, ts}` | Agent zjistil použití AI nástroje; `acted` je true jen po skutečném ukončení procesů |
+| `issue_resolved` | `{key, auto: true}` | Nález agenta se uzavřel, protože ho agent přestal hlásit |
+| `api_watch_alert` | `{kind, ip, message}` | Podezřelé použití API, například sledovaného přístupového údaje |
+| `receive_private_msg` | data odesílatele | Soukromá zpráva pro místnost |
+
+| Událost (klient → server) | Data | Účinek |
+|---|---|---|
+| `join_private` | `{room_id}` | Vstup do místnosti pro soukromé zprávy |
+| `ping_presence` | `{room_id, user}` | Heartbeat mobilu, objeví se mezi připojenými klienty |
+| `send_private_msg` | `{target, message, …}` | Přepošle se jako `receive_private_msg` do místnosti `target`; jen ze spojení admina nebo superadmina, jinak se tiše zahodí |
+
+## Změny proti starší stránce API
+
+Předchozí reference uváděla endpointy, které na současném serveru neexistují. Použijte náhrady:
+
+| Uváděno dříve | Nyní |
+|---|---|
+| `POST /api/login` (JSON) | `POST /login` (formulář) a `POST /login/totp` |
+| `/healthz`, `/api/health`, `GET /api/status` | `GET /api/status_check` (s přihlášením) nebo `GET /status.json` (s přihlášením) |
+| `GET/DELETE /api/v1/issues/<key>`, `…/acknowledge`, `…/tag`, `…/comment`, `…/history` | endpointy `/api/issues/<key_b64>/…` výše |
+| `POST /api/v1/issues/batch_analyse` | `POST /api/analyze/active_issues`, `POST /api/incidents/analyze` |
+| `/api/v1/agents`, `/api/v1/agents/<hostname>`, `/api/v1/agents/register` | `/api/agents/list`, `/api/agents/<hostname>/detail`, `/api/agents/register`, `/api/agents/delete` |
+| `POST /api/v1/actions/<id>/approve`, `/reject`, `GET …/output` | `…/execute`, `…/delete`, `POST /api/ssh/stream` |
+| `GET /api/analytics/changes_since_login` | `GET /api/analytics/changes_recent`, `/api/overview?since=` |
+| `GET /api/admin/backup/download`, `POST /api/admin/backup/s3` | `GET /api/export/db_backup`, `GET /api/config/backup` |
+| `GET /api/export/incidents`, `GET /api/export/telemetry` | `…/incidents.csv`, `…/telemetry.csv` |
+| `PUT /api/patterns/<id>` | `POST /api/patterns/<id>/toggle` |
+| Socket.IO `resolve`, `agent_status`, `telemetry_update`, `chat_message`, klientské `chat` | `new_alert`, `new_issue` (znovu od v2026.12.080), `issue_resolved`; chat jde přes `POST /api/chat` |
+| API klíče jako `Authorization: Bearer` | hlavička `X-API-Key` (Bearer je jen pro tokeny agentů) |
+| `POST /api/agents/<hostname>/config`, `config_update` v odpovědi na ingest | odstraněno; konfigurace agenta přichází z balíčku a správy konfigurace |

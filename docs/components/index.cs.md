@@ -1,0 +1,68 @@
+# Komponenty
+
+Sentinel není jeden program, ale skupina spolupracujících částí. **Povinný je jen Sentinel** (server). Ostatní přidáte podle toho, co chcete hlídat.
+
+## Mapa
+
+```mermaid
+flowchart LR
+    subgraph Stroje["Sledované stroje"]
+        AG["Agent"]
+    end
+    subgraph Sber["Sběr bez agenta"]
+        OH["Overhealth<br/>(SSH sběr)"]
+        LOG[("logy")]
+    end
+    subgraph Sit["Síť"]
+        AL["Alert<br/>(útoky, blokace)"]
+        AE["Aegis<br/>(sonda — návrh)"]
+    end
+    S["<b>Sentinel</b><br/>nálezy · predikce · AI · upozornění"]
+    DET["Detektory<br/>(pluginy)"]
+    AG -->|HTTPS| S
+    OH --> LOG --> DET --> S
+    AE -.-> AL
+    AL -->|HTTPS| S
+    S --> GW["AI brána"]
+    S --> UI["Webové UI"]
+    S --> APP["Aplikace (Android)"]
+    S --> CON["Konzole (TUI)"]
+    S --> HW["HW robot (RPi)"]
+    S --> NOT["Upozornění<br/>telefon · e-mail · Teams"]
+```
+
+## Přehled
+
+| Komponenta | Co dělá | Kde běží | Nutná? |
+|---|---|---|---|
+| [Agent](agent.md) | každou minutu zkontroluje stroj a pošle výsledek | každý sledovaný stroj | doporučená |
+| [Automatická reakce](auto-response.md) | volitelné zásahy agenta a Sentinelu (blokace, ukončení procesu) | agent / Sentinel | ne (výchozí nanečisto) |
+| [Detektory a pluginy](plugins.md) | čtou logy a hledají v nich problémy | server Sentinelu | podle zdrojů |
+| [Overhealth](overhealth.md) | sbírá stav strojů přes SSH a zapisuje logy pro detektory | jeden stroj s SSH přístupem | ne (kde nejde agent) |
+| [Alert](alert.md) | bezpečnostní dashboard sítě — útoky, blokace, honeypot | libovolný stroj | ne |
+| [Aegis](aegis.md) | síťová sonda (IDS) | — | návrh |
+| [Konzole](console.md) | ovládání Sentinelu z terminálu | počítač správce | ne |
+| [Aplikace](app.md) | Android klient | telefon | ne |
+| [HW robot](hw.md) | robot s Raspberry Pi: stav světlem, očima, zvukem a vibrací | Raspberry Pi | ne |
+| [AI Autofix](autofix.md) | AI návrhy oprav se schválením člověkem | server Sentinelu | ne |
+| [AI brána](ai-gateway.md) | jeden OpenAI koncový bod před modely — výběr backendu, záložní cesta, fronta | server Sentinelu (nebo jiný stroj) | doporučeno s AI |
+
+## Jak putuje informace
+
+```mermaid
+sequenceDiagram
+    participant Z as Zdroj (agent / detektor / alert)
+    participant S as Sentinel
+    participant U as Vy
+    Z->>S: hlášení (stav, zpráva, závažnost)
+    S->>S: ignorovaný? duplicita? už existuje?
+    S->>S: uložit nález, přeložit do srozumitelné věty
+    S-->>U: upozornění (podle vašich filtrů)
+    U->>S: otevřete kartu, vyřešíte / ignorujete
+    Z->>S: problém zmizel → nález se vyřeší sám
+```
+
+!!! tip "S čím začít"
+    1. **Sentinel** na server ([Instalace](../admin/installation.md)).
+    2. **Agent** na stroje, které chcete hlídat ([Nasazení agentů](../admin/agents.md)).
+    3. Volitelně **Alert**, pokud chcete vidět útoky ze sítě.

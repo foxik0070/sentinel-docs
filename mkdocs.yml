@@ -1,0 +1,258 @@
+site_name: Sentinel Documentation
+site_description: "Sentinel Commander v2026.12.089 — Hybrid AI Log Monitor & Analyzer for Linux Infrastructure"
+site_author: FoxiK
+copyright: "FoxiK 2026 · foxik0070@gmail.com"
+
+# Repository
+repo_name: lukas/sentinel-docs
+repo_url: https://git.example.com/lukas/sentinel-docs
+edit_uri: edit/main/docs/
+
+# Theme
+theme:
+  name: material
+  font:
+    text: Roboto
+    code: Fira Code
+  icon:
+    repo: fontawesome/brands/git-alt
+    logo: material/shield-check
+  favicon: https://raw.githubusercontent.com/microsoft/fluentui-system-icons/main/assets/Shield/SVG/ic_fluent_shield_24_regular.svg
+
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: black
+      accent: cyan
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: black
+      accent: cyan
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+  features:
+    # Navigation
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.indexes
+    - navigation.top
+    - navigation.tracking
+    - navigation.footer
+    # TOC
+    - toc.follow
+    # Search
+    - search.suggest
+    - search.highlight
+    - search.share
+    # Content
+    - content.code.copy
+    - content.code.annotate
+    - content.code.select
+    - content.tabs.link
+    - content.tooltips
+    # Header
+    - header.autohide
+
+# CSS overrides
+extra_css:
+  - stylesheets/sentinel.css
+
+# Markdown extensions
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+      permalink_title: Link to this section
+      toc_depth: 3
+  - pymdownx.details
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+      auto_title: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.tabbed:
+      alternate_style: true
+      combine_header_slug: true
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.tasklist:
+      custom_checkbox: true
+  - pymdownx.keys
+  - pymdownx.mark
+  - pymdownx.critic
+  - pymdownx.caret
+  - pymdownx.tilde
+  - pymdownx.smartsymbols
+
+# Extra
+extra:
+  # Language switcher in header (next to search)
+  alternate:
+    - name: English
+      link: /
+      lang: en
+    - name: Čeština
+      link: /cs/
+      lang: cs
+  social:
+    - icon: fontawesome/brands/git-alt
+      link: https://git.example.com/lukas
+      name: Gitea
+  analytics:
+    feedback:
+      title: Was this page helpful?
+      ratings:
+        - icon: material/thumb-up-outline
+          name: Yes
+          data: 1
+          note: Thanks for your feedback!
+        - icon: material/thumb-down-outline
+          name: No
+          data: 0
+          note: Thanks — let us know how to improve.
+
+# Plugins
+plugins:
+  - search:
+      lang:
+        - en
+        - cs
+  - i18n:
+      docs_structure: suffix
+      fallback_to_default: true
+      reconfigure_material: true
+      reconfigure_search: true
+      languages:
+        - locale: en
+          default: true
+          name: English
+          build: true
+        - locale: cs
+          name: Čeština
+          build: true
+          nav_translations:
+            🏠 Home: 🏠 Úvod
+            🚀 Getting Started: 🚀 Začínáme
+            What Is Sentinel: Co je Sentinel
+            First Steps: První kroky
+            Glossary: Slovníček
+            👤 For Users: 👤 Pro uživatele
+            Overview: Přehled
+            All Components: Všechny komponenty
+            AI Gateway: AI brána
+            Findings: Nálezy
+            Notifications: Upozornění
+            Predictions & Trends: Predikce a trendy
+            Agents: Agenti
+            AI Chat: Chat s AI
+            Full User Guide: Úplná uživatelská příručka
+            🛠️ For Administrators: 🛠️ Pro správce
+            Installation: Instalace
+            Configuration: Konfigurace
+            Deploying Agents: Nasazení agentů
+            Access & Roles: Přístup a role
+            Notification Channels: Kanály upozornění
+            AI & Language Model: AI a jazykový model
+            Maintenance: Údržba
+            Full Deployment Reference: Úplná referenční příručka nasazení
+            Host Setup (AI): Příprava hostitele (AI)
+            Troubleshooting: Řešení problémů
+            Automatic Response: Automatická reakce
+            🧩 Components: 🧩 Komponenty
+            Remote Agent: Vzdálený agent
+            Detectors & Plugins: Detektory a pluginy
+            Local Network Dashboard: Dashboard lokální sítě
+            Console Client: Konzolový klient
+            Overhealth Monitor: Overhealth Monitor
+            HW Robot: HW Robot (RPi)
+            Network Probe (Aegis): Síťová sonda (Aegis)
+            Sentinel App: Sentinel App (Android)
+            AI Autofix: AI Autofix
+            💻 For Developers: 💻 Pro vývojáře
+            Architecture: Architektura
+            Database: Databáze
+            Agent Protocol & Integrations: Protokol agenta a integrace
+            AI Layer: AI vrstva
+            Frontend: Frontend
+            Contributing: Přispívání
+            Developer Guide: Programátorská dokumentace
+            📚 Reference: 📚 Reference
+            API Reference: API Reference
+            What's New: Co je nového
+  - minify:
+      minify_html: true
+      minify_js: true
+      minify_css: true
+      htmlmin_opts:
+        remove_comments: true
+  - git-revision-date-localized:
+      enable_creation_date: true
+      type: timeago
+      fallback_to_build_date: true
+
+# Navigation
+nav:
+  - 🏠 Home: index.md
+  - 🚀 Getting Started:
+      - What Is Sentinel: getting-started/what-is-sentinel.md
+      - First Steps: getting-started/first-steps.md
+      - Glossary: getting-started/glossary.md
+  - 👤 For Users:
+      - Overview: user/overview.md
+      - Findings: user/findings.md
+      - Notifications: user/notifications.md
+      - Predictions & Trends: user/predictions.md
+      - Agents: user/agents.md
+      - AI Chat: user/chat.md
+  - 🛠️ For Administrators:
+      - Installation: admin/installation.md
+      - Configuration: admin/configuration.md
+      - Deploying Agents: admin/agents.md
+      - Access & Roles: admin/access.md
+      - Notification Channels: admin/channels.md
+      - AI & Language Model: admin/ai.md
+      - Maintenance: admin/maintenance.md
+      - Troubleshooting: TROUBLESHOOTING.md
+      - Automatic Response: components/auto-response.md
+      - Host Setup (AI): host-setup.md
+  - 🧩 Components:
+      - All Components: components/index.md
+      - Remote Agent: components/agent.md
+      - Detectors & Plugins: components/plugins.md
+      - Local Network Dashboard: components/alert.md
+      - Console Client: components/console.md
+      - Overhealth Monitor: components/overhealth.md
+      - HW Robot: components/hw.md
+      - Network Probe (Aegis): components/aegis.md
+      - Sentinel App: components/app.md
+      - AI Autofix: components/autofix.md
+      - AI Gateway: components/ai-gateway.md
+  - 💻 For Developers:
+      - Architecture: dev/architecture.md
+      - Database: dev/database.md
+      - Agent Protocol & Integrations: dev/agent-protocol.md
+      - AI Layer: dev/ai.md
+      - Frontend: dev/frontend.md
+      - Contributing: dev/contributing.md
+  - 📚 Reference:
+      - API Reference: dev/api.md
+      - What's New: reference/whats-new.md
