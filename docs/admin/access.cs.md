@@ -1,0 +1,91 @@
+# Přístup a role
+
+## Role
+
+| Role | Co smí |
+|---|---|
+| **viewer** | číst přehled, nálezy, grafy, dokumentaci |
+| **operator** | navíc pracovat s tikety RT |
+| **admin** | navíc řešit a ignorovat nálezy, schvalovat akce, nastavení, osobní upozornění, čtecí API klíče, kanál **Root** (přihlášení roota), okno AI, surové soubory logů (prohlížeč logů, analýza logů, logy v kontextu chatu) |
+| **superadmin** | navíc správa rolí, registrace agentů, nastavení AI brány, všechny API klíče, povolené příkazy (allowlist), nastavení, která určují, kdo se přihlásí a kam jdou data a příkazy (LDAP, SSH, adresář logů, adresa AI, server MQTT/SMTP), záloha a obnova celého configu |
+
+Kanál **Root** je rolím nižším než admin skrytý všude: v seznamech nálezů, historii, exportech, analytice, kontextu pro AI, detailu podle klíče, v navrhovaných akcích i počtech detektorů. API klíč ho vidí jen s rozsahem `read:root`.
+
+Viewer nemůže komentovat nález. Nastavení nebo odebrání role uživatele odhlásí a odhlášení či zrušení relace ukončí i její živé spojení.
+
+## Jak Sentinel určí roli
+
+```mermaid
+flowchart LR
+    L["Přihlášení"] --> Q{"Účet z config.yaml?"}
+    Q -->|web.username| SA["superadmin"]
+    Q -->|web.viewer_username| V["viewer"]
+    Q -->|ne| D{"Role uložená v Sentinelu<br/>(Správa rolí)?"}
+    D -->|ano| R["ta role"]
+    D -->|ne| G{"Jméno v seznamech<br/>ldap.*_users?"}
+    G -->|ano| R2["role podle seznamu"]
+    G -->|ne| V2["okno: požádat o roli<br/>(nebo viewer: ldap.default_role)"]
+```
+
+- Lokální účet z `web.username` je vždy **superadmin** — kdo má přístup ke configu, má k serveru stejně plný přístup. Tímto účtem nastavíte role ostatním.
+- Změna role se projeví **do 5 minut** i přihlášenému uživateli; odhlašovat ho není potřeba.
+
+## LDAP
+
+```yaml
+ldap:
+  enabled: true
+  host: ldap.example.com
+  port: 636
+  use_ssl: true
+  base_dn: dc=example,dc=com
+  search_user_dn: ou=people
+  user_login_attr: uid
+  bind_dn: uid=sentinel,ou=services,dc=example,dc=com   # účet pro vyhledání uživatele
+  bind_password: <heslo>
+  superadmin_users: [jnovak]
+  admin_users: [pdvorak, mmala]
+  operator_users: []
+  viewer_users: []
+```
+
+LDAP účet, který není v žádném seznamu a nemá roli ve Správě rolí, **nemá přístup**: po přihlášení uvidí jen okno s výzvou, ať požádá superadmina o roli, a objeví se ve Správě rolí. Po přidělení role stačí stránku obnovit. `role_request_contact` v sekci `ldap` (e-mail nebo `https://` URL) přidá do okna odkaz. `default_role: viewer` v sekci `ldap` pustí čtení každému účtu z adresáře.
+
+!!! tip "Role bez úpravy configu"
+    Uživatelská nabídka → **Správa rolí** (jen superadmin): u každého uživatele výběr role. Uložená role má přednost před seznamy v configu.
+
+## Dvoufázové ověření (2FA)
+
+Nastavení → **2FA**: naskenujte QR kód aplikací (Google Authenticator, Aegis, FreeOTP…) a potvrďte kódem. Při dalším přihlášení se po hesle zeptá na kód. Funguje pro lokální i LDAP účty.
+
+2FA se nastavuje a zapíná jen v prohlížeči. Dokud je zapnuté, nelze ho nastavit znovu. Socket.IO s jménem a heslem se řídí stejnými pravidly jako REST API: účet s 2FA potřebuje přihlášení přes web nebo API klíč a neúspěšné pokusy se počítají do blokace přihlášení.
+
+## API klíče
+
+Pro skripty, monitoring a mobilní aplikaci. Nastavení → **REST API klíče** → zvolte jméno, rozsah a volitelně platnost. Klíč se zobrazí **jen jednou**.
+
+| Rozsah (scope) | Odpovídá roli | Kdo smí vydat |
+|---|---|---|
+| `read`, `read:issues` | viewer | admin |
+| `read:root` | viewer + kanál Root | admin |
+| `write`, `write:actions` | admin | superadmin |
+| `admin:users` | superadmin | superadmin |
+
+```bash
+curl -H "X-API-Key: <klíč>" https://sentinel.example.com/api/v1/issues
+```
+
+Klíč nikdy nesmí víc než ten, kdo ho vytvořil: řídí se jeho aktuální rolí, oprávněními a stroji, přestane fungovat, když je jeho účet zakázán nebo zanikne, a se smazáním účtu se smaže. Vystupuje jako `apikey:<název>`, nesmí se jmenovat jako uživatel, neumí spravovat klíče a nepřihlásí se do Alertu.
+
+U každého klíče vidíte, kdy byl vytvořen, kdy naposledy použit a do kdy platí. Nepoužívaný klíč smažte.
+
+## Ochrana přihlášení
+
+```yaml
+security:
+  login_max_attempts: 5      # po 5 neúspěšných pokusech…
+  login_ban_time: 300        # …blokace adresy na 5 minut
+  whitelist: [127.0.0.1]     # adresy, které se neblokují
+```
+
+Aktivní relace a historii přihlášení najdete v Nastavení (**Aktivní sessions**) a v auditu uživatelů.
