@@ -1,0 +1,54 @@
+# Agents
+
+An **agent** is a small program on a monitored machine. Every minute it runs its checks and sends the result to Sentinel. This page shows how to watch agents in the app. Installing and configuring the agent is covered in the administrators section.
+
+## How an agent communicates
+
+```mermaid
+sequenceDiagram
+    participant A as Agent (machine)
+    participant S as Sentinel
+    loop every cycle (~60 s)
+        A->>A: checks (disks, services, security, updates…)
+        A->>S: HTTPS: state + changes + metrics
+        S-->>A: OK
+    end
+    Note over S: no report for > 3 min → agent offline
+```
+
+The agent **always connects to Sentinel by itself** (outbound HTTPS). Sentinel never connects to machines and needs no open port on them.
+
+## Agents table
+
+Open it from the left menu (**Infrastructure → Manage Agents**, or the agents badge in the top bar) or via the **Agents offline** tile.
+
+| Column | Meaning |
+|---|---|
+| **State** | online / offline (green / red dot) |
+| **Host** | machine name |
+| **Version** | agent version; "✓ current", or a warning when it differs from most of the fleet |
+| **OS** | distribution and version |
+| **Incidents** | number of active findings by severity |
+| **Response** | when the agent last reported |
+
+- Click a header to **sort**.
+- **Search** and **filters** (state, version) are above the table. Below it is "Showing X of Y"; when a filter hides something, a notice with a **Show all** button appears.
+- With more than one group, agents are **grouped by cluster**.
+- On a phone a list of cards replaces the table.
+
+Click a row to open the **agent detail**: active findings with full text, OS, version, charts and last report.
+
+## Offline agent
+
+When an agent has not reported for more than 3 minutes, Sentinel creates the finding **Agent not reporting** (Agents category, high severity) and sends a notification according to your filters. The finding tells two situations apart:
+
+- **was stopped** — the agent said goodbye before going silent (service stopped or system shutting down); if this was not planned, find out who stopped it;
+- **disappeared without saying goodbye** — the machine is off, unreachable over the network, or the agent crashed.
+
+As soon as the agent reports again, the finding resolves by itself. A restart during a package update comes back sooner and reports nothing. If a machine is off on purpose (maintenance, test machine), turn off offline reports with the **bell** icon in the agent's row, or put it into maintenance.
+
+!!! tip "Agent is offline — what to check"
+    1. Is the machine running? (`ping`)
+    2. Is the agent service running? (`systemctl status sentinel-agent`)
+    3. Can the machine reach Sentinel? (`curl -k -o /dev/null -w '%{http_code}' http://<sentinel>:5050/login` → 200)
+    4. Agent log: `journalctl -u sentinel-agent -n 50`
